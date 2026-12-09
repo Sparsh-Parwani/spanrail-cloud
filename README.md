@@ -15,6 +15,10 @@
 
 <!-- VIDEO SLOT: Edit on GitHub.com and drag-and-drop your <10 MB H.264 .mp4 onto a blank line right below this comment (keep it bare and outside <div>/<table> for GitHub Mobile compatibility). -->
 
+
+https://github.com/user-attachments/assets/44414d0c-a543-4024-ac20-8a29744daadd
+
+
 ---
 
 ## Why Spanrail Cloud
@@ -26,16 +30,19 @@ Production tool-calling agents fail silently on PII leaks, infinite tool loops, 
 ### Desktop (`1440×900` — Traces Ledger, Waterfall Inspector & HITL Queue)
 
 <!-- SCREENSHOT 1: Drag-and-drop your 10,000-row Traces Ledger + Slide-Over Waterfall Inspector screenshot below -->
+<img width="1917" height="1078" alt="ledger-waterfall" src="https://github.com/user-attachments/assets/24693c34-ac13-4975-bb51-506f22ead292" />
 
 <!-- SCREENSHOT 2: Drag-and-drop your HITL Queue JSON Payload Diff screenshot below -->
+<img width="1917" height="1078" alt="hitl-diff" src="https://github.com/user-attachments/assets/5d1ff86b-eb96-41a7-9d16-c96de5d1e350" />
 
 <!-- SCREENSHOT 3: Drag-and-drop your Prompt-Diff Evals (v14 vs v15) screenshot below -->
+<img width="1917" height="1078" alt="evals-diff" src="https://github.com/user-attachments/assets/3b4089d5-a783-404b-a272-51332bbce762" />
 
 ### Mobile (`390×844` — Native Thumb-Zone Navigation & Stacked Cards)
 
-| Mobile Traces Ledger & Bottom Dock | Mobile Bottom-Sheet Inspector |
+| Mobile Traces Ledger & Bottom Dock | HITL approval queue |
 | :---: | :---: |
-| <!-- MOBILE SHOT 1: Drag-and-drop mobile ledger shot here --> | <!-- MOBILE SHOT 2: Drag-and-drop mobile bottom-sheet shot here --> |
+| <img width="816" height="1600" alt="Traces-mobile" src="https://github.com/user-attachments/assets/cd81948d-7ebf-42a0-ba50-49aa95227863" /> | <img width="817" height="1600" alt="HITL-mobile" src="https://github.com/user-attachments/assets/7f62485f-7609-4ac1-8a11-9d786a5981cc" /> |
 
 ## Core Capabilities
 
