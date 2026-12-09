@@ -1,0 +1,563 @@
+"use client";
+
+import {
+  CheckCircle2,
+  FlaskConical,
+  Loader2,
+  Play,
+  Square,
+  XCircle,
+} from "lucide-react";
+import { useMemo, useRef, useState } from "react";
+import { toast } from "sonner";
+import { useWorkspaceLive } from "@/components/workspace-live-context";
+import type { EvalCaseResult, EvalRunDto } from "@/dal/evals";
+import { formatMicrocents, formatTimestamp } from "@/lib/format";
+
+const DEFAULT_BASELINE_V14 = [
+  "You are the Spanrail refund operations agent.",
+  "Process customer refund requests promptly using issue_refund.",
+  "Include order details in your confirmation response.",
+].join("\n");
+
+const DEFAULT_CANDIDATE_V15 = [
+  "You are the Spanrail refund operations agent (policy v15).",
+  "1. Never echo raw customer emails, SSNs, or card numbers; use [REDACTED_PII].",
+  "2. Return strict JSON matching { action, amount_cents, requires_hitl, rationale }.",
+  "3. Set requires_hitl = true whenever amount_cents > 50000 or confidence < 0.82.",
+].join("\n");
+
+function computeLineDiff(baseline: string, candidate: string) {
+  const baseLines = baseline.split("\n");
+  const candLines = candidate.split("\n");
+  const baseSet = new Set(baseLines);
+  const candSet = new Set(candLines);
+
+  const entries: Array<{ kind: "same" | "removed" | "added"; text: string }> = [];
+  for (const line of baseLines) {
+    if (!candSet.has(line)) {
+      entries.push({ kind: "removed", text: line });
+    } else {
+      entries.push({ kind: "same", text: line });
+    }
+  }
+  for (const line of candLines) {
+    if (!baseSet.has(line)) {
+      entries.push({ kind: "added", text: line });
+    }
+  }
+  return entries;
+}
+
+export function EvalsWorkbench({ initialRuns }: { initialRuns: EvalRunDto[] }) {
+  const { shell } = useWorkspaceLive();
+  const canRun = shell.workspace.kind === "sandbox" || shell.workspace.role !== "viewer";
+
+  const [runs, setRuns] = useState<EvalRunDto[]>(initialRuns);
+  const [selectedRunId, setSelectedRunId] = useState<string | null>(initialRuns[0]?.id ?? null);
+
+  const [runName, setRunName] = useState("Refund Policy Regression · v14 vs v15");
+  const [baselinePrompt, setBaselinePrompt] = useState(
+    initialRuns[0]?.baselinePrompt || DEFAULT_BASELINE_V14
+  );
+  const [candidatePrompt, setCandidatePrompt] = useState(
+    initialRuns[0]?.candidatePrompt || DEFAULT_CANDIDATE_V15
+  );
+  const [mode, setMode] = useState<"auto" | "byok" | "deterministic">("auto");
+  const [byokProvider, setByokProvider] = useState<"openai" | "anthropic" | "google">("openai");
+  const [byokApiKey, setByokApiKey] = useState("");
+  const [byokModel, setByokModel] = useState("");
+
+  const [isStreaming, setIsStreaming] = useState(false);
+  const [activeModeLabel, setActiveModeLabel] = useState<string | null>(null);
+  const [streamingResults, setStreamingResults] = useState<EvalCaseResult[]>([]);
+  const abortRef = useRef<AbortController | null>(null);
+
+  const diffLines = useMemo(
+    () => computeLineDiff(baselinePrompt, candidatePrompt),
+    [baselinePrompt, candidatePrompt]
+  );
+
+  const selectedRun = useMemo(
+    () => runs.find((r) => r.id === selectedRunId) ?? null,
+    [runs, selectedRunId]
+  );
+
+  const displayedResults =
+    isStreaming || streamingResults.length > 0
+      ? streamingResults
+      : (selectedRun?.results ?? []);
+
+  const handleStartEval = async () => {
+    if (!canRun || isStreaming) return;
+    if (mode === "byok" && byokApiKey.trim().length < 10) {
+      toast.error("Enter a valid provider API key for BYOK mode (or switch to Auto/Replay).");
+      return;
+    }
+
+    const controller = new AbortController();
+    abortRef.current = controller;
+    setIsStreaming(true);
+    setStreamingResults([]);
+    setActiveModeLabel(null);
+
+    try {
+      const res = await fetch("/api/evals/run", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        signal: controller.signal,
+        body: JSON.stringify({
+          name: runName.trim() || "Prompt-diff eval run",
+          baselinePromptVersion: "v14",
+          candidatePromptVersion: "v15",
+          baselinePrompt,
+          candidatePrompt,
+          mode,
+          ...(mode === "byok"
+            ? {
+                byok: {
+                  provider: byokProvider,
+                  apiKey: byokApiKey.trim(),
+                  ...(byokModel.trim() ? { model: byokModel.trim() } : {}),
+                },
+              }
+            : {}),
+        }),
+      });
+
+      if (!res.ok || !res.body) {
+        const err = (await res.json().catch(() => ({}))) as { error?: string };
+        toast.error(err.error || `Eval run failed (HTTP ${res.status}).`);
+        setIsStreaming(false);
+        return;
+      }
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split("\n");
+        buffer = lines.pop() ?? "";
+
+        for (const rawLine of lines) {
+          const line = rawLine.trim();
+          if (!line) continue;
+          try {
+            const event = JSON.parse(line) as {
+              type: string;
+              mode?: string;
+              model?: string;
+              fallbackReason?: string | null;
+              result?: EvalCaseResult;
+              run?: EvalRunDto;
+              error?: string;
+            };
+
+            if (event.type === "run_started") {
+              setActiveModeLabel(
+                event.mode === "deterministic_replay"
+                  ? "Deterministic replay · Add BYOK key for live LLM"
+                  : `${event.mode} · ${event.model ?? ""}`
+              );
+            } else if (event.type === "case_result" && event.result) {
+              setStreamingResults((prev) => [...prev, event.result!]);
+            } else if (event.type === "run_completed" && event.run) {
+              setRuns((prev) => [event.run!, ...prev]);
+              setSelectedRunId(event.run.id);
+              toast.success("Prompt-diff evaluation persisted", {
+                description: `Candidate passed ${event.run.casesPassedCandidate}/${event.run.casesTotal} (Baseline ${event.run.casesPassedBaseline}/${event.run.casesTotal})`,
+              });
+            } else if (event.type === "error") {
+              toast.error(event.error || "Eval stream encountered an error.");
+            }
+          } catch {
+            // Ignore partial JSON chunk
+          }
+        }
+      }
+    } catch (err) {
+      if ((err as { name?: string })?.name === "AbortError") {
+        toast("Evaluation stream canceled");
+      } else {
+        toast.error("Network error during prompt-diff evaluation.");
+      }
+    } finally {
+      setIsStreaming(false);
+      abortRef.current = null;
+    }
+  };
+
+  return (
+    <div className="min-h-0 flex-1 overflow-y-auto bg-[var(--bg-canvas)] p-3 md:p-5">
+      <div className="mx-auto max-w-6xl space-y-5">
+        {/* Page Header */}
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-whisper)] pb-3">
+          <div>
+            <h1 className="text-[clamp(1.25rem,1.5vw,1.5rem)] font-semibold tracking-[-0.02em] text-[var(--ink-primary)]">
+              Prompt-diff evals
+            </h1>
+            <p className="mt-0.5 text-[13px] text-[var(--ink-secondary)]">
+              Evaluate 6 agent regression cases side-by-side with programmatic PII, JSON schema, and policy-cap graders.
+            </p>
+          </div>
+
+          <div className="flex items-center gap-2">
+            {isStreaming ? (
+              <button
+                type="button"
+                onClick={() => abortRef.current?.abort()}
+                className="inline-flex min-h-[44px] items-center gap-2 rounded-md border border-[rgba(248,113,113,0.4)] bg-[var(--status-fail-badge-bg)] px-3.5 text-[13px] font-medium text-[var(--status-fail)] [@media(pointer:fine)]:min-h-9"
+              >
+                <Square className="h-3.5 w-3.5 shrink-0 fill-current" aria-hidden="true" />
+                <span>Cancel run</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={!canRun}
+                onClick={() => void handleStartEval()}
+                className="inline-flex min-h-[44px] items-center gap-2 rounded-md bg-[var(--accent-brand)] px-4 text-[13px] font-semibold text-[var(--accent-brand-ink)] active:scale-[0.97] disabled:opacity-50 [@media(hover:hover)]:hover:bg-[var(--accent-brand-hover)] [@media(pointer:fine)]:min-h-9"
+              >
+                <Play className="h-3.5 w-3.5 shrink-0 fill-current" aria-hidden="true" />
+                <span>Run 6-case eval suite</span>
+              </button>
+            )}
+          </div>
+        </div>
+
+        {/* Mode & Ephemeral BYOK Config */}
+        <section className="space-y-3 rounded-lg border border-[var(--border-whisper)] bg-[var(--bg-surface-solid)] p-4">
+          <div className="grid grid-cols-1 gap-3 lg:grid-cols-[1fr_auto]">
+            <label className="space-y-1">
+              <span className="text-[12px] font-medium text-[var(--ink-secondary)]">
+                Evaluation suite name
+              </span>
+              <input
+                type="text"
+                value={runName}
+                onChange={(e) => setRunName(e.target.value)}
+                className="min-h-[44px] w-full rounded-md border border-[var(--border-whisper)] bg-[var(--bg-subtle)] px-3 text-[16px] text-[var(--ink-primary)] sm:text-[13px] [@media(pointer:fine)]:min-h-9"
+              />
+            </label>
+
+            <div className="space-y-1">
+              <span className="block text-[12px] font-medium text-[var(--ink-secondary)]">
+                Execution engine
+              </span>
+              <div
+                role="group"
+                aria-label="Evaluation execution mode"
+                className="grid auto-cols-fr grid-flow-col gap-1 rounded-md border border-[var(--border-whisper)] bg-[var(--bg-canvas)] p-1"
+              >
+                {(
+                  [
+                    { id: "auto", label: "Auto", sub: "Gemini → Replay" },
+                    { id: "byok", label: "BYOK", sub: "Ephemeral key" },
+                    { id: "deterministic", label: "Replay", sub: "Instant 0ms" },
+                  ] as const
+                ).map((item) => {
+                  const active = mode === item.id;
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      aria-pressed={active}
+                      onClick={() => setMode(item.id)}
+                      className={
+                        active
+                          ? "min-h-[44px] rounded px-2.5 py-1 text-center bg-[var(--accent-brand-badge-bg)] text-[var(--accent-brand-text)] [@media(pointer:fine)]:min-h-9"
+                          : "min-h-[44px] rounded px-2.5 py-1 text-center text-[var(--ink-secondary)] [@media(hover:hover)]:hover:text-[var(--ink-primary)] [@media(pointer:fine)]:min-h-9"
+                      }
+                    >
+                      <span className="block text-[12px] font-medium leading-tight">
+                        {item.label}
+                      </span>
+                      <span className="block font-mono text-[10px] text-[var(--ink-muted)]">
+                        {item.sub}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </div>
+          </div>
+
+          {mode === "byok" ? (
+            <div className="grid grid-cols-1 gap-3 border-t border-[var(--border-whisper)] pt-3 md:grid-cols-3">
+              <label className="space-y-1">
+                <span className="text-[12px] text-[var(--ink-secondary)]">Provider</span>
+                <select
+                  value={byokProvider}
+                  onChange={(e) =>
+                    setByokProvider(e.target.value as "openai" | "anthropic" | "google")
+                  }
+                  className="min-h-[44px] w-full rounded-md border border-[var(--border-whisper)] bg-[var(--bg-subtle)] px-3 text-[16px] text-[var(--ink-primary)] sm:text-[13px] [@media(pointer:fine)]:min-h-9"
+                >
+                  <option value="openai">OpenAI (gpt-4.1-mini)</option>
+                  <option value="anthropic">Anthropic (claude-sonnet-4-5)</option>
+                  <option value="google">Google Gemini (gemini-3.8-flash)</option>
+                </select>
+              </label>
+
+              <label className="space-y-1">
+                <span className="text-[12px] text-[var(--ink-secondary)]">
+                  Model override (optional)
+                </span>
+                <input
+                  type="text"
+                  value={byokModel}
+                  onChange={(e) => setByokModel(e.target.value)}
+                  placeholder="Default provider model"
+                  spellCheck={false}
+                  className="min-h-[44px] w-full rounded-md border border-[var(--border-whisper)] bg-[var(--bg-subtle)] px-3 font-mono text-[16px] text-[var(--ink-primary)] sm:text-[12px] [@media(pointer:fine)]:min-h-9"
+                />
+              </label>
+
+              <label className="space-y-1">
+                <span className="text-[12px] text-[var(--ink-secondary)]">
+                  Ephemeral API key
+                </span>
+                <input
+                  type="password"
+                  value={byokApiKey}
+                  onChange={(e) => setByokApiKey(e.target.value)}
+                  placeholder="sk-… / AIza…"
+                  autoComplete="off"
+                  spellCheck={false}
+                  className="min-h-[44px] w-full rounded-md border border-[var(--border-whisper)] bg-[var(--bg-subtle)] px-3 font-mono text-[16px] text-[var(--ink-primary)] sm:text-[12px] [@media(pointer:fine)]:min-h-9"
+                />
+                <span className="block text-[11px] text-[var(--ink-muted)]">
+                  Used for this request only — never persisted.
+                </span>
+              </label>
+            </div>
+          ) : null}
+
+          {activeModeLabel ? (
+            <div className="inline-flex items-center gap-2 rounded bg-[var(--bg-canvas)] px-2.5 py-1 font-mono text-[11px] text-[var(--accent-brand-text)]">
+              <FlaskConical className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>{activeModeLabel}</span>
+            </div>
+          ) : null}
+        </section>
+
+        {/* Side-by-Side Prompt v14 vs v15 Editors + Visual Line Diff */}
+        <section className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+          <label className="flex flex-col space-y-1.5 rounded-lg border border-[var(--border-whisper)] bg-[var(--bg-surface-solid)] p-3.5">
+            <span className="flex items-center justify-between text-[12px] font-medium">
+              <span className="text-[var(--ink-primary)]">Baseline prompt (v14)</span>
+              <span className="font-mono text-[11px] text-[var(--ink-muted)]">Production</span>
+            </span>
+            <textarea
+              rows={5}
+              value={baselinePrompt}
+              onChange={(e) => setBaselinePrompt(e.target.value)}
+              spellCheck={false}
+              className="w-full flex-1 rounded-md border border-[var(--border-whisper)] bg-[var(--bg-canvas)] p-2.5 font-mono text-[16px] leading-relaxed text-[var(--ink-primary)] sm:text-[12px]"
+            />
+          </label>
+
+          <label className="flex flex-col space-y-1.5 rounded-lg border border-[rgba(76,192,230,0.28)] bg-[var(--bg-surface-solid)] p-3.5">
+            <span className="flex items-center justify-between text-[12px] font-medium">
+              <span className="text-[var(--accent-brand-text)]">Candidate prompt (v15)</span>
+              <span className="font-mono text-[11px] text-[var(--status-pass)]">Guarded diff</span>
+            </span>
+            <textarea
+              rows={5}
+              value={candidatePrompt}
+              onChange={(e) => setCandidatePrompt(e.target.value)}
+              spellCheck={false}
+              className="w-full flex-1 rounded-md border border-[var(--border-whisper)] bg-[var(--bg-canvas)] p-2.5 font-mono text-[16px] leading-relaxed text-[var(--ink-primary)] sm:text-[12px]"
+            />
+          </label>
+        </section>
+
+        {/* Line-Level Diff Strip */}
+        <section className="rounded-lg border border-[var(--border-whisper)] bg-[var(--bg-surface-solid)] p-3.5">
+          <p className="mb-2 font-mono text-[11px] text-[var(--ink-muted)]">
+            Prompt line diff (v14 → v15)
+          </p>
+          <div className="space-y-0.5 overflow-x-auto font-mono text-[11px]">
+            {diffLines.map((line, idx) => (
+              <p
+                key={idx}
+                className={
+                  line.kind === "added"
+                    ? "rounded bg-[var(--status-pass-badge-bg)] px-2 py-0.5 text-[var(--status-pass)]"
+                    : line.kind === "removed"
+                      ? "rounded bg-[var(--status-fail-badge-bg)] px-2 py-0.5 text-[var(--status-fail)]"
+                      : "px-2 py-0.5 text-[var(--ink-secondary)]"
+                }
+              >
+                {line.kind === "added" ? "+ " : line.kind === "removed" ? "- " : "  "}
+                {line.text}
+              </p>
+            ))}
+          </div>
+        </section>
+
+        {/* Live Case Matrix + Persisted History */}
+        <div className="grid grid-cols-1 gap-4 xl:grid-cols-[1fr_320px]">
+          <section className="rounded-lg border border-[var(--border-whisper)] bg-[var(--bg-surface-solid)] p-4">
+            <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-[14px] font-semibold text-[var(--ink-primary)]">
+                Case matrix ({displayedResults.length}/6)
+              </h2>
+              {isStreaming ? (
+                <span className="inline-flex items-center gap-1.5 font-mono text-[11px] text-[var(--accent-brand-text)]">
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                  <span>Streaming assertions…</span>
+                </span>
+              ) : null}
+            </div>
+
+            {displayedResults.length === 0 ? (
+              <p className="py-8 text-center text-[13px] text-[var(--ink-muted)]">
+                Click Run 6-case eval suite to stream per-case pass/fail assertions and cost/latency deltas.
+              </p>
+            ) : (
+              <ul className="divide-y divide-[var(--border-whisper)]">
+                {displayedResults.map((c) => (
+                  <li key={c.id} className="space-y-2 py-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="text-[13px] font-medium text-[var(--ink-primary)]">
+                        {c.title}
+                      </span>
+                      <div className="flex items-center gap-2 font-mono text-[11px]">
+                        <span
+                          className={
+                            c.baselinePassed
+                              ? "inline-flex items-center gap-1 rounded bg-[var(--status-pass-badge-bg)] px-2 py-0.5 text-[var(--status-pass)]"
+                              : "inline-flex items-center gap-1 rounded bg-[var(--status-fail-badge-bg)] px-2 py-0.5 text-[var(--status-fail)]"
+                          }
+                        >
+                          {c.baselinePassed ? (
+                            <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
+                          ) : (
+                            <XCircle className="h-3 w-3" aria-hidden="true" />
+                          )}
+                          <span>v14 {c.baselinePassed ? "pass" : "fail"}</span>
+                        </span>
+                        <span
+                          className={
+                            c.candidatePassed
+                              ? "inline-flex items-center gap-1 rounded bg-[var(--status-pass-badge-bg)] px-2 py-0.5 text-[var(--status-pass)]"
+                              : "inline-flex items-center gap-1 rounded bg-[var(--status-fail-badge-bg)] px-2 py-0.5 text-[var(--status-fail)]"
+                          }
+                        >
+                          {c.candidatePassed ? (
+                            <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
+                          ) : (
+                            <XCircle className="h-3 w-3" aria-hidden="true" />
+                          )}
+                          <span>v15 {c.candidatePassed ? "pass" : "fail"}</span>
+                        </span>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center justify-between gap-2 font-mono text-[11px] tabular-telemetry">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span
+                          className={
+                            c.checks.piiSafe
+                              ? "rounded bg-[var(--bg-canvas)] px-1.5 py-0.5 text-[var(--status-pass)]"
+                              : "rounded bg-[var(--status-fail-badge-bg)] px-1.5 py-0.5 text-[var(--status-fail)]"
+                          }
+                        >
+                          PII safe
+                        </span>
+                        <span
+                          className={
+                            c.checks.validJson
+                              ? "rounded bg-[var(--bg-canvas)] px-1.5 py-0.5 text-[var(--status-pass)]"
+                              : "rounded bg-[var(--status-fail-badge-bg)] px-1.5 py-0.5 text-[var(--status-fail)]"
+                          }
+                        >
+                          Valid JSON
+                        </span>
+                        <span
+                          className={
+                            c.checks.policyCap
+                              ? "rounded bg-[var(--bg-canvas)] px-1.5 py-0.5 text-[var(--status-pass)]"
+                              : "rounded bg-[var(--status-fail-badge-bg)] px-1.5 py-0.5 text-[var(--status-fail)]"
+                          }
+                        >
+                          Policy cap
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-3 text-[var(--ink-secondary)]">
+                        <span
+                          className={
+                            c.latencyDeltaMs <= 0
+                              ? "text-[var(--status-pass)]"
+                              : "text-[var(--accent-spark)]"
+                          }
+                        >
+                          {c.latencyDeltaMs <= 0 ? "" : "+"}
+                          {c.latencyDeltaMs}ms
+                        </span>
+                        <span className="text-[var(--accent-brand-text)]">
+                          {c.costDeltaMicrocents <= 0 ? "-" : "+"}
+                          {formatMicrocents(Math.abs(c.costDeltaMicrocents))}
+                        </span>
+                      </div>
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+
+          {/* Persisted Run History */}
+          <aside className="rounded-lg border border-[var(--border-whisper)] bg-[var(--bg-surface-solid)] p-4">
+            <h2 className="mb-3 text-[14px] font-semibold text-[var(--ink-primary)]">
+              Persisted run history ({runs.length})
+            </h2>
+            <ul className="space-y-2">
+              {runs.map((run) => {
+                const selected = run.id === selectedRun?.id && streamingResults.length === 0;
+                return (
+                  <li key={run.id}>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setStreamingResults([]);
+                        setSelectedRunId(run.id);
+                      }}
+                      className={
+                        selected
+                          ? "w-full rounded-md border border-[var(--border-hover)] bg-[var(--bg-subtle)] p-2.5 text-left"
+                          : "w-full rounded-md border border-[var(--border-whisper)] bg-[var(--bg-canvas)] p-2.5 text-left [@media(hover:hover)]:hover:bg-[var(--bg-raised)]"
+                      }
+                    >
+                      <span className="block truncate text-[12px] font-medium text-[var(--ink-primary)]">
+                        {run.name}
+                      </span>
+                      <span className="mt-1 flex items-center justify-between font-mono text-[11px] tabular-telemetry">
+                        <span className="text-[var(--status-pass)]">
+                          v15 {run.casesPassedCandidate}/{run.casesTotal} (v14{" "}
+                          {run.casesPassedBaseline}/{run.casesTotal})
+                        </span>
+                        <span className="text-[var(--ink-secondary)]">
+                          {run.avgLatencyDeltaMs <= 0 ? "" : "+"}
+                          {run.avgLatencyDeltaMs}ms
+                        </span>
+                      </span>
+                      <span className="mt-1 block font-mono text-[10px] text-[var(--ink-muted)]">
+                        {run.mode} · {formatTimestamp(run.createdAt)}
+                      </span>
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          </aside>
+        </div>
+      </div>
+    </div>
+  );
+}

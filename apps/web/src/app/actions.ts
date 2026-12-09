@@ -1,0 +1,346 @@
+"use server";
+
+import crypto from "node:crypto";
+import { and, eq } from "drizzle-orm";
+import { updateTag } from "next/cache";
+import { headers } from "next/headers";
+import { z } from "zod";
+import {
+  assertCapability,
+  AuthorizationError,
+  requireWorkspaceContext,
+} from "@/dal/context";
+import { ConflictError, decideHitlCheckpoint, type HitlCheckpointDto } from "@/dal/hitl";
+import { updatePolicyPatchSchema, updateTenantPolicy } from "@/dal/settings";
+import {
+  mutateTraceFlag,
+  NotFoundError,
+  QuotaExceededError,
+  SandboxWriteCapError,
+  SimulatedFailureError,
+} from "@/dal/traces";
+import { db } from "@/db";
+import { apikey, member } from "@/db/schema";
+import { auth } from "@/lib/auth";
+import type { GuardrailPolicyConfig } from "@/lib/guardrails";
+import { processPolarWebhookIdempotently } from "@/lib/polar";
+
+export type ActionResult<T> =
+  | { ok: true; data: T }
+  | {
+      ok: false;
+      error: string;
+      code?: string;
+      status?: number;
+      fieldErrors?: Record<string, string[] | undefined>;
+    };
+
+function mapActionError(error: unknown): ActionResult<never> {
+  if (error instanceof AuthorizationError) {
+    return { ok: false, error: error.message, code: error.code, status: error.status };
+  }
+  if (error instanceof ConflictError) {
+    return { ok: false, error: error.message, code: error.code, status: error.status };
+  }
+  if (error instanceof SimulatedFailureError) {
+    return { ok: false, error: error.message, code: error.code, status: error.status };
+  }
+  if (error instanceof NotFoundError) {
+    return { ok: false, error: error.message, code: error.code, status: error.status };
+  }
+  if (error instanceof QuotaExceededError) {
+    return { ok: false, error: error.message, code: error.code, status: error.status };
+  }
+  if (error instanceof SandboxWriteCapError) {
+    return { ok: false, error: error.message, code: error.code, status: error.status };
+  }
+  console.error("[action] Unhandled error:", error);
+  return {
+    ok: false,
+    error: "An unexpected server error occurred while saving your change.",
+    code: "INTERNAL_ERROR",
+    status: 500,
+  };
+}
+
+const toggleTraceFlagSchema = z.object({
+  traceId: z.string().uuid(),
+  field: z.enum(["starred", "reviewed"]),
+  value: z.boolean(),
+});
+
+export async function toggleTraceFlagAction(
+  rawInput: z.infer<typeof toggleTraceFlagSchema>
+): Promise<ActionResult<{ traceId: string; field: "starred" | "reviewed"; value: boolean }>> {
+  const parsed = toggleTraceFlagSchema.safeParse(rawInput);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      error: "Invalid trace mutation input.",
+      code: "VALIDATION_ERROR",
+      fieldErrors: z.flattenError(parsed.error).fieldErrors,
+    };
+  }
+
+  try {
+    const ctx = await requireWorkspaceContext();
+    const data = await mutateTraceFlag(ctx, parsed.data);
+    updateTag(`traces:${ctx.tenantKey}`);
+    return { ok: true, data };
+  } catch (error) {
+    return mapActionError(error);
+  }
+}
+
+const decideHitlSchema = z.object({
+  checkpointId: z.string().uuid(),
+  expectedVersion: z.number().int().min(1),
+  decision: z.enum(["approve", "edit_approve", "reject"]),
+  editedPayload: z.record(z.string(), z.unknown()).nullable().optional(),
+  note: z.string().max(500).nullable().optional(),
+});
+
+export async function decideHitlCheckpointAction(
+  rawInput: z.infer<typeof decideHitlSchema>
+): Promise<ActionResult<{ checkpoint: HitlCheckpointDto; resumedSpanId: string }>> {
+  const parsed = decideHitlSchema.safeParse(rawInput);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      error: "Invalid HITL decision payload.",
+      code: "VALIDATION_ERROR",
+      fieldErrors: z.flattenError(parsed.error).fieldErrors,
+    };
+  }
+
+  try {
+    const ctx = await requireWorkspaceContext();
+    const data = await decideHitlCheckpoint(ctx, parsed.data);
+    updateTag(`hitl:${ctx.tenantKey}`);
+    updateTag(`traces:${ctx.tenantKey}`);
+    return { ok: true, data };
+  } catch (error) {
+    return mapActionError(error);
+  }
+}
+
+export async function updateGuardrailPolicyAction(
+  rawPatch: z.infer<typeof updatePolicyPatchSchema>
+): Promise<ActionResult<GuardrailPolicyConfig>> {
+  const parsed = updatePolicyPatchSchema.safeParse(rawPatch);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      error: "Invalid guardrail policy settings.",
+      code: "VALIDATION_ERROR",
+      fieldErrors: z.flattenError(parsed.error).fieldErrors,
+    };
+  }
+
+  try {
+    const ctx = await requireWorkspaceContext();
+    const data = await updateTenantPolicy(ctx, parsed.data);
+    updateTag(`policies:${ctx.tenantKey}`);
+    return { ok: true, data };
+  } catch (error) {
+    return mapActionError(error);
+  }
+}
+
+export async function replayIdempotencyWebhookTestAction(): Promise<
+  ActionResult<{
+    webhookId: string;
+    firstDelivery: "processed" | "deduplicated" | "ignored";
+    secondDelivery: "processed" | "deduplicated" | "ignored";
+    quotaDeltaTotal: number;
+  }>
+> {
+  try {
+    const ctx = await requireWorkspaceContext();
+    assertCapability(ctx, "billing:replay_test");
+
+    const nonce = crypto.randomBytes(6).toString("hex");
+    const webhookId = `evt_idempotency_demo_${nonce}`;
+    const orgIdHint = ctx.kind === "org" ? ctx.orgId : `sandbox:${ctx.sandboxId}`;
+
+    // Deliver the exact same Polar event twice sequentially through the production transaction
+    const sharedPayload = {
+      type: "subscription.updated",
+      data: {
+        id: `sub_demo_${nonce}`,
+        metadata: {
+          referenceId: orgIdHint,
+        },
+        // Intentionally uses a neutral event type on replay demo so existing org plan isn't unexpectedly downgraded
+        note: "Spanrail Cloud idempotency verification event",
+      },
+    };
+
+    const first = await processPolarWebhookIdempotently({
+      webhookId,
+      eventType: "order.replay_verification",
+      payload: sharedPayload,
+      orgIdHint,
+      revalidate: false,
+    });
+
+    const second = await processPolarWebhookIdempotently({
+      webhookId,
+      eventType: "order.replay_verification",
+      payload: sharedPayload,
+      orgIdHint,
+      revalidate: false,
+    });
+
+    updateTag(`billing:${ctx.kind === "org" ? ctx.orgId : ctx.sandboxId}`);
+
+    return {
+      ok: true,
+      data: {
+        webhookId,
+        firstDelivery: first.outcome,
+        secondDelivery: second.outcome,
+        quotaDeltaTotal: first.quotaDelta + second.quotaDelta,
+      },
+    };
+  } catch (error) {
+    return mapActionError(error);
+  }
+}
+
+const createApiKeySchema = z.object({
+  name: z.string().min(2).max(64),
+  expiresInDays: z.number().int().min(1).max(365).optional(),
+});
+
+export async function createOrgApiKeyAction(
+  rawInput: z.infer<typeof createApiKeySchema>
+): Promise<ActionResult<{ id: string; name: string; rawKey: string; maskedKey: string }>> {
+  const parsed = createApiKeySchema.safeParse(rawInput);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      error: "Provide a descriptive API key name (2-64 characters).",
+      code: "VALIDATION_ERROR",
+      fieldErrors: z.flattenError(parsed.error).fieldErrors,
+    };
+  }
+
+  try {
+    const ctx = await requireWorkspaceContext();
+    assertCapability(ctx, "apiKey:manage");
+    if (ctx.kind !== "org") {
+      throw new AuthorizationError(
+        "Sign in to an organization to provision sr_live_* API keys.",
+        403,
+        "SANDBOX_RESTRICTED"
+      );
+    }
+
+    const created = await auth.api.createApiKey({
+      body: {
+        name: parsed.data.name.trim(),
+        organizationId: ctx.orgId,
+        prefix: "sr_live_",
+        ...(parsed.data.expiresInDays
+          ? { expiresIn: parsed.data.expiresInDays * 24 * 60 * 60 }
+          : {}),
+      },
+      headers: await headers(),
+    });
+
+    updateTag(`settings:${ctx.tenantKey}`);
+
+    return {
+      ok: true,
+      data: {
+        id: created.id,
+        name: created.name ?? parsed.data.name.trim(),
+        rawKey: created.key,
+        maskedKey: `${created.prefix ?? "sr_live_"}${created.start ?? "****"}...`,
+      },
+    };
+  } catch (error) {
+    return mapActionError(error);
+  }
+}
+
+const revokeApiKeySchema = z.object({
+  keyId: z.string().min(1).max(128),
+});
+
+export async function revokeOrgApiKeyAction(
+  rawInput: z.infer<typeof revokeApiKeySchema>
+): Promise<ActionResult<{ revokedId: string }>> {
+  const parsed = revokeApiKeySchema.safeParse(rawInput);
+  if (!parsed.success) {
+    return { ok: false, error: "Invalid API key identifier.", code: "VALIDATION_ERROR" };
+  }
+
+  try {
+    const ctx = await requireWorkspaceContext();
+    assertCapability(ctx, "apiKey:manage");
+    if (ctx.kind !== "org") {
+      throw new AuthorizationError("Organization admin session required.", 403);
+    }
+
+    const deleted = await db
+      .delete(apikey)
+      .where(and(eq(apikey.id, parsed.data.keyId), eq(apikey.referenceId, ctx.orgId)))
+      .returning({ id: apikey.id });
+
+    if (deleted.length === 0) {
+      throw new NotFoundError("API key not found in active organization.");
+    }
+
+    updateTag(`settings:${ctx.tenantKey}`);
+    return { ok: true, data: { revokedId: deleted[0]!.id } };
+  } catch (error) {
+    return mapActionError(error);
+  }
+}
+
+const updateMemberRoleSchema = z.object({
+  memberId: z.string().min(1).max(128),
+  role: z.enum(["admin", "approver", "viewer"]),
+});
+
+export async function updateOrgMemberRoleAction(
+  rawInput: z.infer<typeof updateMemberRoleSchema>
+): Promise<ActionResult<{ memberId: string; role: string }>> {
+  const parsed = updateMemberRoleSchema.safeParse(rawInput);
+  if (!parsed.success) {
+    return { ok: false, error: "Invalid member role update.", code: "VALIDATION_ERROR" };
+  }
+
+  try {
+    const ctx = await requireWorkspaceContext();
+    assertCapability(ctx, "member:manage");
+    if (ctx.kind !== "org") {
+      throw new AuthorizationError("Organization admin session required.", 403);
+    }
+
+    const [target] = await db
+      .select({ id: member.id, role: member.role, userId: member.userId })
+      .from(member)
+      .where(and(eq(member.id, parsed.data.memberId), eq(member.organizationId, ctx.orgId)))
+      .limit(1);
+
+    if (!target) {
+      throw new NotFoundError("Organization member not found.");
+    }
+    if (target.role === "owner") {
+      throw new AuthorizationError("Cannot demote the organization owner.", 403);
+    }
+
+    await db
+      .update(member)
+      .set({ role: parsed.data.role })
+      .where(and(eq(member.id, target.id), eq(member.organizationId, ctx.orgId)));
+
+    updateTag(`settings:${ctx.tenantKey}`);
+    return { ok: true, data: { memberId: target.id, role: parsed.data.role } };
+  } catch (error) {
+    return mapActionError(error);
+  }
+}

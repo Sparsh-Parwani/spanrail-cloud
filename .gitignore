@@ -1,0 +1,25 @@
+# Dependencies
+node_modules/
+.pnpm-store/
+
+# Next.js & build artifacts
+apps/web/.next/
+apps/web/out/
+packages/sdk/dist/
+*.tsbuildinfo
+
+# Environment & local secrets
+.env
+.env.local
+.env.*.local
+apps/web/.env
+apps/web/.env.local
+apps/web/.env.*.local
+
+# Testing & diagnostics
+coverage/
+playwright-report/
+test-results/
+.vercel/
+.DS_Store
+Thumbs.db

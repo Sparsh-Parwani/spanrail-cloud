@@ -1,0 +1,55 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Enable pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 11
+
+      - name: Setup Node.js 26.x
+        uses: actions/setup-node@v4
+        with:
+          node-version: "26.x"
+          cache: "pnpm"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck @spanrail/sdk
+        run: pnpm --filter @spanrail/sdk typecheck
+
+      - name: Test @spanrail/sdk
+        run: pnpm --filter @spanrail/sdk test
+
+      - name: Build @spanrail/sdk
+        run: pnpm --filter @spanrail/sdk build
+
+      - name: Lint apps/web
+        run: pnpm --filter web lint
+
+      - name: Typecheck apps/web
+        run: pnpm --filter web typecheck
+
+      - name: Test apps/web
+        run: pnpm --filter web test
+
+      - name: Build apps/web
+        env:
+          DATABASE_URL: "postgresql://ci:ci@localhost:5432/spanrail_ci"
+          BETTER_AUTH_SECRET: "ci_placeholder_secret_minimum_32_characters_long"
+          SANDBOX_COOKIE_SECRET: "ci_placeholder_sandbox_secret_minimum_32_chars"
+          BETTER_AUTH_URL: "http://localhost:3000"
+          NEXT_PUBLIC_APP_URL: "http://localhost:3000"
+        run: pnpm --filter web build

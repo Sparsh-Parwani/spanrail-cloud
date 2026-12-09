@@ -1,0 +1,190 @@
+import "server-only";
+import { cache } from "react";
+import { eq } from "drizzle-orm";
+import { cookies, headers } from "next/headers";
+import { redirect } from "next/navigation";
+import { ensureUserHasActiveOrganization } from "@/dal/org";
+import { findActiveSandboxByCookie, SANDBOX_COOKIE_NAME } from "@/dal/sandbox";
+import { db } from "@/db";
+import { organization } from "@/db/schema";
+import { auth } from "@/lib/auth";
+import {
+  canOrgRolePerform,
+  canSandboxPerform,
+  normalizeOrgRole,
+  sanitizeCallbackUrl,
+  type OrgRole,
+  type WorkspaceCapability,
+} from "@/lib/permissions";
+
+export type OrgWorkspaceContext = {
+  kind: "org";
+  tenantKey: string;
+  orgId: string;
+  orgName: string;
+  orgSlug: string;
+  userId: string;
+  userEmail: string;
+  userName: string;
+  role: OrgRole;
+};
+
+export type SandboxWorkspaceContext = {
+  kind: "sandbox";
+  tenantKey: string;
+  sandboxId: string;
+  writeCount: number;
+  liveLlmCalls: number;
+  simFailureMode: boolean;
+  expiresAt: Date;
+};
+
+export type WorkspaceContext = OrgWorkspaceContext | SandboxWorkspaceContext;
+
+export class AuthorizationError extends Error {
+  readonly status: number;
+  readonly code: string;
+
+  constructor(message: string, status = 403, code = "FORBIDDEN") {
+    super(message);
+    this.name = "AuthorizationError";
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export const resolveWorkspaceContext = cache(async (): Promise<WorkspaceContext | null> => {
+  const reqHeaders = await headers();
+  const authSession = await auth.api.getSession({ headers: reqHeaders });
+
+  if (authSession?.user && authSession?.session) {
+    const activeOrg = await ensureUserHasActiveOrganization({
+      userId: authSession.user.id,
+      userName: authSession.user.name,
+      sessionId: authSession.session.id,
+      currentActiveOrgId: (authSession.session as { activeOrganizationId?: string | null })
+        .activeOrganizationId,
+    });
+
+    const role = normalizeOrgRole(activeOrg.role);
+    return {
+      kind: "org",
+      tenantKey: `org:${activeOrg.orgId}`,
+      orgId: activeOrg.orgId,
+      orgName: activeOrg.orgName,
+      orgSlug: activeOrg.orgSlug,
+      userId: authSession.user.id,
+      userEmail: authSession.user.email,
+      userName: authSession.user.name,
+      role,
+    };
+  }
+
+  const cookieStore = await cookies();
+  const sandboxCookie = cookieStore.get(SANDBOX_COOKIE_NAME)?.value;
+  const sandbox = await findActiveSandboxByCookie(sandboxCookie);
+  if (!sandbox) {
+    return null;
+  }
+
+  return {
+    kind: "sandbox",
+    tenantKey: `sandbox:${sandbox.id}`,
+    sandboxId: sandbox.id,
+    writeCount: sandbox.writeCount,
+    liveLlmCalls: sandbox.liveLlmCalls,
+    simFailureMode: sandbox.simFailureMode,
+    expiresAt: sandbox.expiresAt,
+  };
+});
+
+/**
+ * Use in Server Components for instant zero-auth sandbox entry or active org load.
+ * Redirects through /api/sandbox/bootstrap if neither session nor valid sr_sandbox cookie exists.
+ */
+export async function requireWorkspaceOrBootstrap(currentPath = "/"): Promise<WorkspaceContext> {
+  const ctx = await resolveWorkspaceContext();
+  if (ctx) return ctx;
+
+  const safeNext = sanitizeCallbackUrl(currentPath, "/");
+  redirect(`/api/sandbox/bootstrap?next=${encodeURIComponent(safeNext)}`);
+}
+
+/**
+ * Use in Server Actions & Route Handlers where redirecting is inappropriate.
+ */
+export async function requireWorkspaceContext(): Promise<WorkspaceContext> {
+  const ctx = await resolveWorkspaceContext();
+  if (!ctx) {
+    throw new AuthorizationError(
+      "Active workspace session or sandbox cookie required.",
+      401,
+      "UNAUTHENTICATED"
+    );
+  }
+  return ctx;
+}
+
+export function assertCapability(
+  ctx: WorkspaceContext,
+  capability: WorkspaceCapability
+): void {
+  if (ctx.kind === "org") {
+    if (!canOrgRolePerform(ctx.role, capability)) {
+      throw new AuthorizationError(
+        `Role '${ctx.role}' is not permitted to perform '${capability}'.`,
+        403,
+        "INSUFFICIENT_ROLE"
+      );
+    }
+    return;
+  }
+
+  if (!canSandboxPerform(capability)) {
+    throw new AuthorizationError(
+      `Sign in to an organization with admin permissions to perform '${capability}'.`,
+      403,
+      "SANDBOX_RESTRICTED"
+    );
+  }
+}
+
+/**
+ * Verifies an external @spanrail/sdk Bearer API key (sr_live_*) via @better-auth/api-key.
+ * Strictly resolves org ownership from the verified DB key record — never falls back to cookies.
+ */
+export async function verifyOrgApiKeyHeader(
+  authorizationHeader: string | null
+): Promise<{ orgId: string; keyId: string; keyName: string | null } | null> {
+  if (!authorizationHeader) return null;
+  const match = /^Bearer\s+(.+)$/i.exec(authorizationHeader.trim());
+  const rawKey = match?.[1]?.trim();
+  if (!rawKey) return null;
+
+  const verification = await auth.api.verifyApiKey({
+    body: {
+      key: rawKey,
+    },
+  });
+
+  if (!verification?.valid || !verification.key?.referenceId) {
+    return null;
+  }
+
+  const orgId = String(verification.key.referenceId);
+  const [orgRow] = await db
+    .select({ id: organization.id })
+    .from(organization)
+    .where(eq(organization.id, orgId))
+    .limit(1);
+
+  if (!orgRow) {
+    return null;
+  }
+
+  return {
+    orgId: orgRow.id,
+    keyId: verification.key.id,
+    keyName: verification.key.name ?? null,
+  };
+}
