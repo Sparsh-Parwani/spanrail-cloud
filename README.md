@@ -60,8 +60,8 @@ Production tool-calling agents fail silently on PII leaks, infinite tool loops, 
 ```mermaid
 flowchart LR
   SDK["@spanrail/sdk / Demo Agent"] -->|POST /api/v1/traces| Guard["Inline Guardrails (PII + Loop Breaker)"]
-  Guard -->|Atomic Quota Check| PG[(Neon Postgres)]
-  Guard -->|after() usage event| Polar[Polar.sh Sandbox]
+  Guard -->|Atomic Quota Check| PG[("Neon Postgres")]
+  Guard -->|"Async usage event"| Polar["Polar.sh Sandbox"]
   Agent["Vercel AI SDK 7+ Agent"] -->|Policy Violation| CP["hitl_checkpoints (PENDING_APPROVAL)"]
   CP -->|Indexed Cursor SSE| Queue["/hitl Operator Inbox"]
   Queue -->|A / E / R Server Action| Resume["Stateless Resumption + Spans"]
