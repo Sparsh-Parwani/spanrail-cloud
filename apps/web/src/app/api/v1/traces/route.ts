@@ -6,12 +6,14 @@ import {
   resolveWorkspaceContext,
   verifyOrgApiKeyHeader,
 } from "@/dal/context";
+import { consumeRateLimitBucket } from "@/dal/sandbox";
 import {
   ingestTraceBatch,
   queryTracesPage,
   QuotaExceededError,
   SandboxWriteCapError,
 } from "@/dal/traces";
+import { assertSameOriginRequest, CsrfError } from "@/lib/csrf";
 import { ingestPolarTraceEvent } from "@/lib/polar";
 
 const MAX_INGEST_BYTES = 256 * 1024;
@@ -31,7 +33,9 @@ export async function GET(request: NextRequest) {
       cursor: sp.get("cursor") ?? undefined,
       limit: sp.get("limit") ? Number(sp.get("limit")) : undefined,
       q: sp.get("q") ?? undefined,
-      status: (sp.get("status") as "all" | "ok" | "error" | "pending_approval" | "blocked" | "cached" | null) ?? undefined,
+      status:
+        (sp.get("status") as "all" | "ok" | "error" | "pending_approval" | "blocked" | "cached" | null) ??
+        undefined,
       service: sp.get("service") ?? undefined,
       guardrail:
         (sp.get("guardrail") as
@@ -101,14 +105,28 @@ export async function POST(request: NextRequest) {
       target = { kind: "org", orgId: verifiedKey.orgId };
       tenantTagKey = `org:${verifiedKey.orgId}`;
     } else {
+      assertSameOriginRequest(request);
       const ctx = await resolveWorkspaceContext();
-      if (!ctx) {
+      if (!ctx || ctx.kind === "readonly_preview") {
         return NextResponse.json(
           { error: "Authentication or Bearer sr_live_* API key required." },
           { status: 401 }
         );
       }
       assertCapability(ctx, "trace:ingest");
+
+      const rl = await consumeRateLimitBucket({
+        key: `ingest_cookie:${ctx.tenantKey}`,
+        limit: 60,
+        windowMs: 60_000,
+      });
+      if (!rl.allowed) {
+        return NextResponse.json(
+          { error: "Ingestion rate limit exceeded (60 req/min).", code: "RATE_LIMITED" },
+          { status: 429 }
+        );
+      }
+
       target =
         ctx.kind === "org"
           ? { kind: "org", orgId: ctx.orgId }
@@ -124,37 +142,46 @@ export async function POST(request: NextRequest) {
       idempotencyKey,
     });
 
-    revalidateTag(`traces:${tenantTagKey}`, { expire: 0 });
-    if (target.kind === "org") {
-      revalidateTag(`billing:${target.orgId}`, { expire: 0 });
-      if (result.insertedCount > 0 && result.polarExternalCustomerId) {
-        const externalCustomerId = result.polarExternalCustomerId;
-        const orgId = target.orgId;
-        const count = result.insertedCount;
-        const serviceName = result.primaryServiceName;
-        after(async () => {
-          await ingestPolarTraceEvent({
-            externalCustomerId,
-            orgId,
-            traceCount: count,
-            serviceName,
+    if (!result.deduplicated) {
+      revalidateTag(`traces:${tenantTagKey}`, { expire: 0 });
+      if (target.kind === "org") {
+        revalidateTag(`billing:${target.orgId}`, { expire: 0 });
+        if (result.insertedCount > 0 && result.polarExternalCustomerId) {
+          const externalCustomerId = result.polarExternalCustomerId;
+          const orgId = target.orgId;
+          const count = result.insertedCount;
+          const serviceName = result.primaryServiceName;
+          after(async () => {
+            await ingestPolarTraceEvent({
+              externalCustomerId,
+              orgId,
+              traceCount: count,
+              serviceName,
+            });
           });
-        });
+        }
       }
     }
 
     return NextResponse.json(
       {
         ok: true,
+        deduplicated: result.deduplicated,
         insertedCount: result.insertedCount,
         traceIds: result.traceIds,
         externalTraceIds: result.externalTraceIds,
         redactionsApplied: result.redactionsApplied,
         loopsBlocked: result.loopsBlocked,
       },
-      { status: 201 }
+      { status: result.deduplicated ? 200 : 201 }
     );
   } catch (error) {
+    if (error instanceof CsrfError) {
+      return NextResponse.json(
+        { error: error.message, code: error.code },
+        { status: error.status }
+      );
+    }
     if (error instanceof QuotaExceededError) {
       return NextResponse.json(
         { error: error.message, code: error.code, upgradePath: "/billing" },

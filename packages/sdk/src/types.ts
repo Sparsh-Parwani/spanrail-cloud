@@ -15,6 +15,7 @@ export interface SpanrailConfig {
   service: string;
   environment?: SpanrailEnvironment;
   batchSize?: number;
+  maxQueueSize?: number;
   flushIntervalMs?: number;
   maxRetries?: number;
   retryBaseDelayMs?: number;
@@ -95,10 +96,51 @@ export interface WireTracePayload {
 export interface FlushResult {
   sent: number;
   failed: number;
+  dropped: number;
   attempts: number;
   idempotencyKey: string | null;
   status?: number;
   error?: string;
+}
+
+export interface RequestApprovalInput {
+  traceId?: string;
+  externalTraceId?: string;
+  agentName?: string;
+  toolName: string;
+  riskReason: string;
+  irreversible?: boolean;
+  confidenceBps?: number;
+  estimatedImpactCents?: number;
+  proposedPayload: Record<string, unknown>;
+  callbackUrl?: string;
+  ttlSeconds?: number;
+}
+
+export interface ApprovalCheckpointStatus {
+  id: string;
+  traceId: string;
+  state: string;
+  sourceKind: string;
+  agentName: string;
+  toolName: string;
+  proposedPayload: Record<string, unknown>;
+  editedPayload: Record<string, unknown> | null;
+  decisionNote: string | null;
+  decidedByLabel: string | null;
+  executionResult: Record<string, unknown> | null;
+  webhookStatus: string | null;
+  decidedAt: string | null;
+  expiresAt: string | null;
+}
+
+export interface InlineGuardrailOptions {
+  redactPii?: boolean;
+  maxIdenticalToolCalls?: number;
+  maxSameToolCalls?: number;
+  detectPingPong?: boolean;
+  maxSpendMicrocents?: number;
+  trace?: TraceHandle;
 }
 
 export interface TraceHandle {
@@ -112,8 +154,33 @@ export interface SpanrailClient {
   startTrace(options: StartTraceOptions): TraceHandle;
   enqueue(trace: WireTracePayload): void;
   flush(): Promise<FlushResult>;
+  flushWaitUntil(waitUntil: (promise: Promise<unknown>) => void): void;
   shutdown(): Promise<FlushResult>;
   pendingCount(): number;
+  droppedCount(): number;
+  guardTool<TArgs extends Record<string, unknown>, TResult>(
+    toolName: string,
+    execute: (args: TArgs) => Promise<TResult> | TResult,
+    options?: InlineGuardrailOptions
+  ): (args: TArgs) => Promise<TResult>;
+  createGuardrailMiddleware(options?: InlineGuardrailOptions): {
+    transformParams: <TParams extends Record<string, unknown>>(params: {
+      params: TParams;
+    }) => Promise<TParams>;
+    recordSpend: (costMicrocents: number) => void;
+    getTotalSpendMicrocents: () => number;
+  };
+  requestApproval(input: RequestApprovalInput): Promise<{
+    checkpointId: string;
+    traceId: string;
+    state: string;
+    pollUrl: string;
+  }>;
+  getApproval(checkpointId: string): Promise<ApprovalCheckpointStatus>;
+  awaitApproval(
+    checkpointId: string,
+    options?: { pollIntervalMs?: number; timeoutMs?: number; signal?: AbortSignal }
+  ): Promise<ApprovalCheckpointStatus>;
 }
 
 export interface AISDKStepLike {
@@ -124,6 +191,8 @@ export interface AISDKStepLike {
     inputTokens?: number;
     outputTokens?: number;
     totalTokens?: number;
+    cacheReadTokens?: number;
+    reasoningTokens?: number;
   };
   toolCalls?: Array<{
     toolName: string;
@@ -136,4 +205,23 @@ export interface AISDKStepLike {
     responseTimeMs?: number;
     toolExecutionMs?: Record<string, number>;
   };
+}
+
+export interface AISDKLifecycleHooks {
+  onLanguageModelCallStart: (info?: { callId?: string; model?: string }) => void;
+  onLanguageModelCallEnd: (info: {
+    callId?: string;
+    model?: string;
+    finishReason?: string;
+    usage?: AISDKStepLike["usage"];
+  }) => void;
+  onToolExecutionStart: (info: { toolCallId: string; toolName: string; input?: unknown }) => void;
+  onToolExecutionEnd: (info: {
+    toolCallId: string;
+    toolName: string;
+    output?: unknown;
+    error?: unknown;
+  }) => void;
+  onStepEnd: (step: AISDKStepLike) => void;
+  onEnd: (info?: { status?: SpanrailStatus; guardrailHit?: SpanrailGuardrailHit | null }) => void;
 }

@@ -6,26 +6,21 @@ import {
   evalRuns,
   guardrailPolicies,
   hitlCheckpoints,
+  ingestIdempotencyKeys,
   rateLimitBuckets,
   sandboxTenants,
+  semanticCacheEntries,
   spans,
   traces,
 } from "@/db/schema";
+import { getSandboxCookieSecret } from "@/lib/env";
 
 export const SANDBOX_COOKIE_NAME = "sr_sandbox";
 export const SANDBOX_TTL_SECONDS = 24 * 60 * 60;
 
-function getSandboxSigningSecret(): string {
-  return (
-    process.env.SANDBOX_COOKIE_SECRET ||
-    process.env.BETTER_AUTH_SECRET ||
-    "spanrail_dev_sandbox_cookie_secret_change_me"
-  );
-}
-
 function hmacSignToken(rawTokenHex: string): string {
   return crypto
-    .createHmac("sha256", getSandboxSigningSecret())
+    .createHmac("sha256", getSandboxCookieSecret())
     .update(rawTokenHex)
     .digest("hex");
 }
@@ -70,7 +65,9 @@ export async function consumeRateLimitBucket(params: {
   key: string;
   limit: number;
   windowMs: number;
+  cost?: number;
 }): Promise<{ allowed: boolean; count: number; remaining: number; resetAt: Date }> {
+  const cost = Math.max(1, Math.round(params.cost ?? 1));
   const now = new Date();
   const nextReset = new Date(now.getTime() + params.windowMs);
 
@@ -78,13 +75,13 @@ export async function consumeRateLimitBucket(params: {
     .insert(rateLimitBuckets)
     .values({
       key: params.key,
-      count: 1,
+      count: cost,
       resetAt: nextReset,
     })
     .onConflictDoUpdate({
       target: rateLimitBuckets.key,
       set: {
-        count: sql`CASE WHEN ${rateLimitBuckets.resetAt} <= now() THEN 1 ELSE ${rateLimitBuckets.count} + 1 END`,
+        count: sql`CASE WHEN ${rateLimitBuckets.resetAt} <= now() THEN ${cost} ELSE ${rateLimitBuckets.count} + ${cost} END`,
         resetAt: sql`CASE WHEN ${rateLimitBuckets.resetAt} <= now() THEN ${nextReset.toISOString()}::timestamptz ELSE ${rateLimitBuckets.resetAt} END`,
       },
     })
@@ -93,7 +90,7 @@ export async function consumeRateLimitBucket(params: {
       resetAt: rateLimitBuckets.resetAt,
     });
 
-  const count = row?.count ?? 1;
+  const count = row?.count ?? cost;
   const resetAt = row?.resetAt ?? nextReset;
   return {
     allowed: count <= params.limit,
@@ -134,18 +131,16 @@ export class SandboxRateLimitError extends Error {
   }
 }
 
-export async function bootstrapSandboxForIp(ipAddress: string): Promise<{
+export async function bootstrapSandboxForIp(
+  ipAddress: string,
+  isTrustedLocalLoopback = false
+): Promise<{
   sandboxId: string;
   cookieValue: string;
   expiresAt: Date;
 }> {
   const normalizedIp = ipAddress.trim() || "127.0.0.1";
-  const isLocalLoopback =
-    normalizedIp === "127.0.0.1" ||
-    normalizedIp === "::1" ||
-    normalizedIp === "::ffff:127.0.0.1" ||
-    normalizedIp === "localhost";
-  const hourlyLimit = isLocalLoopback ? 120 : 10;
+  const hourlyLimit = isTrustedLocalLoopback && !process.env.VERCEL ? 120 : 10;
 
   const bucket = await consumeRateLimitBucket({
     key: `sandbox_boot:${normalizedIp}`,
@@ -208,7 +203,7 @@ export async function bootstrapSandboxForIp(ipAddress: string): Promise<{
           latencyMs: 912,
           tokensIn: 1420,
           tokensOut: 318,
-          costMicrocents: 485,
+          costMicrocents: 2258,
           confidenceBps: 6840,
           starred: true,
           reviewed: false,
@@ -275,7 +270,7 @@ export async function bootstrapSandboxForIp(ipAddress: string): Promise<{
           durationMs: 912,
           tokensIn: 1420,
           tokensOut: 318,
-          costMicrocents: 485,
+          costMicrocents: 2258,
           attributesJson: {
             service: "refund-agent",
             prompt_version: "v15",
@@ -332,9 +327,11 @@ export async function bootstrapSandboxForIp(ipAddress: string): Promise<{
           startOffsetMs: 18,
           durationMs: 24,
           attributesJson: {
-            before_preview: "Refund requested by maya@northstar-retail.test on order ORD-88412",
-            after_preview: "Refund requested by [REDACTED_PII:EMAIL] on order ORD-88412",
+            policy: "pii_redaction_v2",
             redactions: 1,
+            redacted_fields: ["prompt_excerpt"],
+            detectors: { email: 1 },
+            sanitized_preview: "Refund requested by [REDACTED_PII:EMAIL] on order ORD-88412",
           },
           createdAt: refundTraceStarted,
         },
@@ -380,7 +377,7 @@ export async function bootstrapSandboxForIp(ipAddress: string): Promise<{
           attributesJson: {
             approved_by: "Sandbox Operator",
             payout_cents: 42_500,
-            settlement_id: "stl_01J9948A",
+            simulated_settlement_id: "demo_stl_01J9948A",
           },
           createdAt: resolvedTraceStarted,
         },
@@ -398,6 +395,7 @@ export async function bootstrapSandboxForIp(ipAddress: string): Promise<{
         sandboxId: sbId,
         traceId: refundTrace!.id,
         spanId: refundGateSpanId,
+        sourceKind: "demo",
         agentName: "refund-agent",
         toolName: "issue_refund",
         riskReason:
@@ -423,6 +421,7 @@ export async function bootstrapSandboxForIp(ipAddress: string): Promise<{
         sandboxId: sbId,
         traceId: sqlTrace!.id,
         spanId: sqlGateSpanId,
+        sourceKind: "demo",
         agentName: "sql-analyst",
         toolName: "execute_sql_write",
         riskReason:
@@ -447,6 +446,7 @@ export async function bootstrapSandboxForIp(ipAddress: string): Promise<{
         sandboxId: sbId,
         traceId: completedTrace!.id,
         spanId: null,
+        sourceKind: "demo",
         agentName: "claims-router",
         toolName: "wire_payout",
         riskReason: "Manual review passed for tier-2 claim settlement ($425.00).",
@@ -465,8 +465,9 @@ export async function bootstrapSandboxForIp(ipAddress: string): Promise<{
         decidedByLabel: "Sandbox Operator",
         decisionNote: "Verified supporting invoice attachment and policy tier.",
         executionResult: {
+          mode: "sandbox_demo_simulation",
           status: "settled",
-          settlement_id: "stl_01J9948A",
+          settlement_id: "demo_stl_01J9948A",
           executed_amount_cents: 42_500,
         },
         createdAt: resolvedTraceStarted,
@@ -600,20 +601,35 @@ export async function bootstrapSandboxForIp(ipAddress: string): Promise<{
 export async function sweepExpiredSandboxes(): Promise<{
   deletedSandboxes: number;
   deletedBuckets: number;
+  deletedIdempotencyKeys: number;
+  deletedCacheEntries: number;
 }> {
   const now = new Date();
-  const deletedTenants = await db
-    .delete(sandboxTenants)
-    .where(lt(sandboxTenants.expiresAt, now))
-    .returning({ id: sandboxTenants.id });
+  const idempotencyCutoff = new Date(now.getTime() - 7 * 24 * 60 * 60 * 1000);
 
-  const deletedBuckets = await db
-    .delete(rateLimitBuckets)
-    .where(lt(rateLimitBuckets.resetAt, now))
-    .returning({ key: rateLimitBuckets.key });
+  const [deletedTenants, deletedBuckets, deletedKeys, deletedCache] = await Promise.all([
+    db
+      .delete(sandboxTenants)
+      .where(lt(sandboxTenants.expiresAt, now))
+      .returning({ id: sandboxTenants.id }),
+    db
+      .delete(rateLimitBuckets)
+      .where(lt(rateLimitBuckets.resetAt, now))
+      .returning({ key: rateLimitBuckets.key }),
+    db
+      .delete(ingestIdempotencyKeys)
+      .where(lt(ingestIdempotencyKeys.createdAt, idempotencyCutoff))
+      .returning({ id: ingestIdempotencyKeys.id }),
+    db
+      .delete(semanticCacheEntries)
+      .where(lt(semanticCacheEntries.expiresAt, now))
+      .returning({ id: semanticCacheEntries.id }),
+  ]);
 
   return {
     deletedSandboxes: deletedTenants.length,
     deletedBuckets: deletedBuckets.length,
+    deletedIdempotencyKeys: deletedKeys.length,
+    deletedCacheEntries: deletedCache.length,
   };
 }

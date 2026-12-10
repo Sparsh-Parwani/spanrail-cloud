@@ -39,6 +39,33 @@ export interface WorkspaceShellData {
 export async function loadWorkspaceShellData(
   ctx: WorkspaceContext
 ): Promise<WorkspaceShellData> {
+  if (ctx.kind === "readonly_preview") {
+    return {
+      workspace: {
+        kind: "sandbox",
+        sandboxId: "preview-00000000",
+        writeCount: 0,
+        liveLlmCalls: 0,
+        expiresAt: new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString(),
+      },
+      policy: {
+        semanticCacheEnabled: true,
+        piiRedactionEnabled: true,
+        loopBreakerEnabled: true,
+        hitlSpendThresholdCents: 50_000,
+        hitlMinConfidenceBps: 8200,
+        simFailureMode: false,
+      },
+      quota: {
+        planSlug: "sandbox",
+        used: 0,
+        limit: 250,
+        label: "Preview mode",
+      },
+      initialCheckpoints: [],
+    };
+  }
+
   const [policy, initialCheckpoints, meterRow] = await Promise.all([
     getTenantPolicy(ctx),
     listHitlCheckpoints(ctx, { state: "all", limit: 50 }),

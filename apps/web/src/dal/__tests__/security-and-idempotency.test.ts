@@ -1,9 +1,6 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
-// Mock server-only so Vitest (Node runtime) can import server DAL modules cleanly
 vi.mock("server-only", () => ({}));
-
-// Mock next/cache & next/headers for isolated unit testing
 vi.mock("next/cache", () => ({
   revalidateTag: vi.fn(),
   updateTag: vi.fn(),
@@ -18,6 +15,10 @@ vi.mock("next/navigation", () => ({
 
 const dbMocks = vi.hoisted(() => {
   const seenWebhooks = new Set<string>();
+  const selectQueue: unknown[][] = [];
+
+  const nextSelectRows = () => selectQueue.shift() ?? [];
+
   const mockTx = {
     insert: vi.fn(() => ({
       values: vi.fn((vals: { webhookId?: string }) => ({
@@ -36,19 +37,22 @@ const dbMocks = vi.hoisted(() => {
     select: vi.fn(() => ({
       from: vi.fn(() => ({
         where: vi.fn(() => ({
-          limit: vi.fn(async () => []),
+          limit: vi.fn(async () => nextSelectRows()),
         })),
       })),
     })),
     update: vi.fn(() => ({
       set: vi.fn(() => ({
-        where: vi.fn(async () => []),
+        where: vi.fn(() => ({
+          returning: vi.fn(async () => []),
+        })),
       })),
     })),
   };
 
   return {
     seenWebhooks,
+    selectQueue,
     mockTx,
     db: {
       transaction: vi.fn(async (cb: (tx: typeof mockTx) => Promise<unknown>) => cb(mockTx)),
@@ -73,9 +77,14 @@ vi.mock("@/lib/auth", () => ({
 }));
 
 import { assertCapability, AuthorizationError, type WorkspaceContext } from "@/dal/context";
-import { ConflictError, decideHitlCheckpoint } from "@/dal/hitl";
-import { getTraceWithSpans } from "@/dal/traces";
-import { processPolarWebhookIdempotently } from "@/lib/polar";
+import {
+  ConflictError,
+  decideHitlCheckpoint,
+  PayloadValidationError,
+  sanitizeEditedPayload,
+} from "@/dal/hitl";
+import { getTraceWithSpans, sortSpansTopologically } from "@/dal/traces";
+import { mapProductIdToPlan, processPolarWebhookIdempotently } from "@/lib/polar";
 
 const viewerCtx: WorkspaceContext = {
   kind: "org",
@@ -105,10 +114,11 @@ const sandboxACtx: WorkspaceContext = {
   expiresAt: new Date(Date.now() + 3600_000),
 };
 
-describe("DAL security, IDOR denial, HITL 409 lock & webhook idempotency", () => {
+describe("Pass 1 security, IDOR denial, atomic HITL lock, payload sanitization & Polar billing defenses", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     dbMocks.seenWebhooks.clear();
+    dbMocks.selectQueue.length = 0;
   });
 
   it("throws 403 AuthorizationError when viewer attempts HITL approval or API key creation", () => {
@@ -159,8 +169,8 @@ describe("DAL security, IDOR denial, HITL 409 lock & webhook idempotency", () =>
     expect(result).toBeNull();
   });
 
-  it("throws 409 ConflictError on stale HITL checkpoint optimistic lock version", async () => {
-    // 1. Policy lookup -> simFailureMode false
+  it("throws 409 ConflictError atomically inside transaction on stale HITL checkpoint version", async () => {
+    // 1. maybeTriggerSimulatedFailure -> policy lookup
     dbMocks.db.select.mockReturnValueOnce({
       from: () => ({
         where: () => ({
@@ -177,7 +187,7 @@ describe("DAL security, IDOR denial, HITL 409 lock & webhook idempotency", () =>
         }),
       }),
     });
-    // 2. Policy lookup inside decideHitlCheckpoint
+    // 2. getTenantPolicy inside decideHitlCheckpoint
     dbMocks.db.select.mockReturnValueOnce({
       from: () => ({
         where: () => ({
@@ -194,28 +204,14 @@ describe("DAL security, IDOR denial, HITL 409 lock & webhook idempotency", () =>
         }),
       }),
     });
-    // 3. Optimistic lock UPDATE returns 0 rows (already decided)
-    dbMocks.db.update.mockReturnValueOnce({
-      set: () => ({
-        where: () => ({
-          returning: async () => [],
-        }),
-      }),
-    });
-    // 4. Lookup existing checkpoint finds it is already COMPLETED v2
-    dbMocks.db.select.mockReturnValueOnce({
-      from: () => ({
-        where: () => ({
-          limit: async () => [
-            {
-              id: "33333333-3333-4333-8333-333333333333",
-              state: "COMPLETED",
-              version: 2,
-            },
-          ],
-        }),
-      }),
-    });
+    // 3. Inside tx: existing checkpoint is already COMPLETED v2
+    dbMocks.selectQueue.push([
+      {
+        id: "33333333-3333-4333-8333-333333333333",
+        state: "COMPLETED",
+        version: 2,
+      },
+    ]);
 
     await expect(
       decideHitlCheckpoint(approverCtx, {
@@ -226,7 +222,29 @@ describe("DAL security, IDOR denial, HITL 409 lock & webhook idempotency", () =>
     ).rejects.toBeInstanceOf(ConflictError);
   });
 
-  it("deduplicates duplicate Polar webhook deliveries with zero second quota mutation", async () => {
+  it("rejects oversized, deeply nested, or prototype-polluting editedPayload objects", () => {
+    const protoPayload = JSON.parse('{"constructor":{"polluted":true}}') as Record<string, unknown>;
+    expect(() => sanitizeEditedPayload(protoPayload, true)).toThrow(PayloadValidationError);
+
+    expect(() =>
+      sanitizeEditedPayload({ huge: "A".repeat(20_000) }, true)
+    ).toThrow(PayloadValidationError);
+
+    const deep = { a: { b: { c: { d: { e: { f: { g: "too deep" } } } } } } };
+    expect(() => sanitizeEditedPayload(deep, true)).toThrow(PayloadValidationError);
+  });
+
+  it("topologically orders 3-level child-before-parent spans cleanly without FK violation", () => {
+    const outOfOrder = [
+      { id: "grandchild", parentSpanId: "child" },
+      { id: "child", parentSpanId: "root" },
+      { id: "root", parentSpanId: null },
+    ];
+    const sorted = sortSpansTopologically(outOfOrder);
+    expect(sorted.map((s) => s.id)).toEqual(["root", "child", "grandchild"]);
+  });
+
+  it("deduplicates duplicate Polar replay verification deliveries with zero second mutation", async () => {
     const webhookId = "evt_test_duplicate_001";
     const first = await processPolarWebhookIdempotently({
       webhookId,
@@ -247,5 +265,47 @@ describe("DAL security, IDOR denial, HITL 409 lock & webhook idempotency", () =>
     expect(first.outcome).toBe("processed");
     expect(second.outcome).toBe("deduplicated");
     expect(second.quotaDelta).toBe(0);
+  });
+
+  it("rejects unauthorized cross-tenant Polar webhook cancellation when payer is not an org admin", async () => {
+    // 1. organization exists
+    dbMocks.selectQueue.push([{ id: "org_victim" }]);
+    // 2. existing billing meter belongs to a different Polar customer & subscription
+    dbMocks.selectQueue.push([
+      {
+        orgId: "org_victim",
+        planSlug: "scale",
+        polarCustomerId: "cus_victim_legit",
+        polarSubscriptionId: "sub_victim_legit",
+        monthlyTraceLimit: 1_000_000,
+        tracesUsedPeriod: 5000,
+        periodStart: new Date(),
+        periodEnd: new Date(Date.now() + 86400_000),
+      },
+    ]);
+    // 3. member lookup finds attacker is NOT an admin/owner of org_victim
+    dbMocks.selectQueue.push([]);
+
+    const res = await processPolarWebhookIdempotently({
+      webhookId: "evt_attacker_cancel_001",
+      eventType: "subscription.canceled",
+      payload: {
+        type: "subscription.canceled",
+        data: {
+          id: "sub_attacker_fake",
+          customer_id: "cus_attacker",
+          customer: { id: "cus_attacker", external_id: "usr_attacker" },
+          metadata: { referenceId: "org_victim" },
+        },
+      },
+      revalidate: false,
+    });
+
+    expect(res.outcome).toBe("ignored");
+    expect(res.quotaDelta).toBe(0);
+  });
+
+  it("returns null for unrecognized Polar product IDs instead of defaulting to pro", () => {
+    expect(mapProductIdToPlan("prod_random_unrecognized_123")).toBeNull();
   });
 });

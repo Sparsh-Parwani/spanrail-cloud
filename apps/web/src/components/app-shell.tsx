@@ -27,21 +27,8 @@ import { formatInt } from "@/lib/format";
 
 function SpanrailLogoMark({ className = "h-5 w-5" }: { className?: string }) {
   return (
-    <svg
-      viewBox="0 0 24 24"
-      fill="none"
-      aria-hidden="true"
-      className={className}
-    >
-      <rect
-        x="2"
-        y="3"
-        width="20"
-        height="18"
-        rx="4"
-        stroke="#4cc0e6"
-        strokeWidth="1.75"
-      />
+    <svg viewBox="0 0 24 24" fill="none" aria-hidden="true" className={className}>
+      <rect x="2" y="3" width="20" height="18" rx="4" stroke="#4cc0e6" strokeWidth="1.75" />
       <path d="M6 8.5h7" stroke="#f0f5f7" strokeWidth="1.8" strokeLinecap="round" />
       <path d="M9 12.5h9" stroke="#2ea8d1" strokeWidth="1.8" strokeLinecap="round" />
       <path d="M6 16.5h5" stroke="#f2994a" strokeWidth="1.8" strokeLinecap="round" />
@@ -113,7 +100,6 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
 
   return (
     <div className="flex h-[100dvh] w-full flex-col overflow-hidden bg-[var(--bg-canvas)] text-[var(--ink-primary)]">
-      {/* Non-blocking ephemeral sandbox banner */}
       {isSandbox ? (
         <div className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--border-whisper)] bg-[var(--bg-surface-solid)] px-3 py-1.5 text-[12px] sm:px-4">
           <div className="flex min-w-0 items-center gap-2">
@@ -134,7 +120,6 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
       ) : null}
 
       <div className="flex min-h-0 flex-1 overflow-hidden">
-        {/* Desktop Sidebar (>= 1024px) */}
         <aside
           aria-label="Workspace navigation"
           className="hidden w-[228px] shrink-0 flex-col border-r border-[var(--border-whisper)] bg-[var(--bg-surface-solid)] lg:flex"
@@ -202,7 +187,6 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
               })}
             </ul>
 
-            {/* Quick guardrail toggles */}
             <div className="mt-5 border-t border-[var(--border-whisper)] pt-3">
               <div className="mb-1.5 flex items-center justify-between px-1.5">
                 <span className="text-[11px] font-medium text-[var(--ink-muted)]">
@@ -236,7 +220,6 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
             </div>
           </nav>
 
-          {/* Bottom trace quota bar */}
           <div className="border-t border-[var(--border-whisper)] p-3">
             <div className="flex items-center justify-between text-[11px]">
               <span className="text-[var(--ink-muted)]">{shell.quota.label}</span>
@@ -256,7 +239,6 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
           </div>
         </aside>
 
-        {/* Tablet Icon Rail (768px - 1023px) */}
         <Tooltip.Provider delay={180}>
           <aside
             aria-label="Compact workspace navigation"
@@ -311,12 +293,9 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
           </aside>
         </Tooltip.Provider>
 
-        {/* Main Content Column */}
         <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-          {/* Top Command Bar (Phone 52px / Desktop 48px) */}
           <header className="flex h-[52px] shrink-0 items-center justify-between gap-2 border-b border-[var(--border-whisper)] bg-[var(--bg-surface-solid)] px-3 md:h-[48px] md:px-4">
             <div className="flex min-w-0 items-center gap-2.5">
-              {/* Mobile logo mark */}
               <Link href="/" className="flex items-center gap-2 md:hidden" aria-label="Spanrail traces">
                 <SpanrailLogoMark className="h-5 w-5 shrink-0" />
                 <span translate="no" className="text-[14px] font-semibold tracking-[-0.02em]">
@@ -324,7 +303,6 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
                 </span>
               </Link>
 
-              {/* Desktop / Tablet Command Palette Trigger */}
               <button
                 type="button"
                 onClick={() => setCommandOpen(true)}
@@ -339,7 +317,6 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
                 </kbd>
               </button>
 
-              {/* Live SSE connection telemetry pill */}
               <span
                 className="hidden items-center gap-1.5 rounded border border-[var(--border-whisper)] bg-[var(--bg-canvas)] px-2 py-1 font-mono text-[11px] text-[var(--ink-secondary)] xl:inline-flex"
                 aria-live="polite"
@@ -348,16 +325,23 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
                   className={
                     sseStatus === "live"
                       ? "h-1.5 w-1.5 rounded-full bg-[var(--status-pass)]"
-                      : "h-1.5 w-1.5 rounded-full bg-[var(--accent-spark)]"
+                      : sseStatus === "paused"
+                        ? "h-1.5 w-1.5 rounded-full bg-[var(--ink-muted)]"
+                        : "h-1.5 w-1.5 rounded-full bg-[var(--accent-spark)]"
                   }
                   aria-hidden="true"
                 />
-                <span>{sseStatus === "live" ? "HITL SSE live" : "SSE syncing…"}</span>
+                <span>
+                  {sseStatus === "live"
+                    ? "HITL SSE live"
+                    : sseStatus === "paused"
+                      ? "SSE standby"
+                      : "SSE syncing…"}
+                </span>
               </span>
             </div>
 
             <div className="flex shrink-0 items-center gap-2">
-              {/* Mobile Search trigger (44x44) */}
               <button
                 type="button"
                 onClick={() => setCommandOpen(true)}
@@ -367,7 +351,6 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
                 <Search className="h-4 w-4 shrink-0" aria-hidden="true" />
               </button>
 
-              {/* Primary CTA: Run HITL Agent (with Alt+R proximity hint on desktop) */}
               <button
                 type="button"
                 disabled={isRunningAgent || !canTriggerAgent}
@@ -381,20 +364,18 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
                 )}
                 <span>{isRunningAgent ? "Running…" : "Run HITL agent"}</span>
                 <kbd className="hidden rounded bg-[rgba(5,11,15,0.2)] px-1 py-0.5 font-mono text-[10px] font-medium text-[var(--accent-brand-ink)] lg:inline-block">
-                  Alt+R
+                  Alt+N
                 </kbd>
               </button>
             </div>
           </header>
 
-          {/* Route Viewport */}
           <main className="relative flex min-h-0 flex-1 flex-col overflow-hidden pb-[calc(56px+env(safe-area-inset-bottom))] md:pb-0">
             {children}
           </main>
         </div>
       </div>
 
-      {/* Phone Fixed Thumb-Zone Bottom Dock (< 768px) */}
       <nav
         aria-label="Mobile navigation"
         className="fixed inset-x-0 bottom-0 z-40 grid h-[calc(56px+env(safe-area-inset-bottom))] grid-cols-5 border-t border-[var(--border-whisper)] bg-[var(--bg-surface-solid)] pb-[env(safe-area-inset-bottom)] md:hidden"

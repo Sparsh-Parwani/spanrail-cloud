@@ -7,17 +7,12 @@ import {
   SandboxRateLimitError,
   sweepExpiredSandboxes,
 } from "@/dal/sandbox";
+import { extractClientIpSafe } from "@/lib/csrf";
+import { getAppBaseUrl, getTrustedOrigins } from "@/lib/env";
 import { sanitizeCallbackUrl } from "@/lib/permissions";
 
-function extractClientIp(request: NextRequest): string {
-  const forwarded = request.headers.get("x-forwarded-for");
-  if (forwarded) {
-    const first = forwarded.split(",")[0]?.trim();
-    if (first) return first;
-  }
-  const realIp = request.headers.get("x-real-ip")?.trim();
-  return realIp || "127.0.0.1";
-}
+const BOT_UA_RE =
+  /bot|crawler|spider|slurp|facebookexternalhit|twitterbot|slackbot|discordbot|whatsapp|linkedinbot|embedly|quora|pinterest|bingpreview|google-inspectiontool|headless/i;
 
 function isHttpsRequest(request: NextRequest): boolean {
   const forwardedProto = request.headers.get("x-forwarded-proto")?.split(",")[0]?.trim();
@@ -27,21 +22,52 @@ function isHttpsRequest(request: NextRequest): boolean {
   return request.nextUrl.protocol === "https:";
 }
 
-function buildSameHostRedirect(request: NextRequest, nextPath: string): URL {
+/**
+ * Strictly resolves redirects against trusted origins (NEVER trusts arbitrary x-forwarded-host).
+ */
+function buildTrustedRedirectUrl(request: NextRequest, nextPath: string): URL {
+  const trusted = new Set(getTrustedOrigins());
   const proto = isHttpsRequest(request) ? "https" : "http";
-  const host =
-    request.headers.get("x-forwarded-host")?.split(",")[0]?.trim() ||
-    request.headers.get("host")?.trim();
+  const host = request.headers.get("host")?.trim();
+
   if (host) {
     const scheme = `${proto}:${"//"}`;
-    return new URL(nextPath, `${scheme}${host}`);
+    try {
+      const candidate = new URL(`${scheme}${host}`);
+      if (
+        trusted.has(candidate.origin) ||
+        (!process.env.VERCEL &&
+          (candidate.hostname === "localhost" || candidate.hostname === "127.0.0.1"))
+      ) {
+        return new URL(nextPath, candidate.origin);
+      }
+    } catch {
+      // Fall through to canonical getAppBaseUrl()
+    }
   }
-  return new URL(nextPath, request.nextUrl.origin);
+
+  return new URL(nextPath, getAppBaseUrl());
 }
 
 export async function GET(request: NextRequest) {
+  // Reject cross-site <img src>, <script src>, or non-document fetches trying to mint DB rows
+  const secFetchDest = request.headers.get("sec-fetch-dest")?.toLowerCase();
+  if (secFetchDest && secFetchDest !== "document" && secFetchDest !== "empty") {
+    return NextResponse.json({ error: "Forbidden subresource fetch." }, { status: 403 });
+  }
+  const secFetchSite = request.headers.get("sec-fetch-site")?.toLowerCase();
+  if (secFetchSite === "cross-site" && secFetchDest !== "document") {
+    return NextResponse.json({ error: "Cross-site bootstrap blocked." }, { status: 403 });
+  }
+
   const nextPath = sanitizeCallbackUrl(request.nextUrl.searchParams.get("next"), "/");
-  const redirectTarget = buildSameHostRedirect(request, nextPath);
+  const redirectTarget = buildTrustedRedirectUrl(request, nextPath);
+
+  // Never allocate DB rows for crawlers / link unfurlers
+  const ua = request.headers.get("user-agent") ?? "";
+  if (BOT_UA_RE.test(ua) && !ua.includes("HeadlessChrome")) {
+    return NextResponse.redirect(redirectTarget);
+  }
 
   const existingCookie = request.cookies.get(SANDBOX_COOKIE_NAME)?.value;
   const existingSandbox = await findActiveSandboxByCookie(existingCookie);
@@ -50,7 +76,8 @@ export async function GET(request: NextRequest) {
   }
 
   try {
-    const { cookieValue } = await bootstrapSandboxForIp(extractClientIp(request));
+    const { ip, isTrustedLocalLoopback } = extractClientIpSafe(request);
+    const { cookieValue } = await bootstrapSandboxForIp(ip, isTrustedLocalLoopback);
 
     if (Math.random() < 0.05) {
       after(async () => {

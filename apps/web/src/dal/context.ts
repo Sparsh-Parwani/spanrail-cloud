@@ -10,12 +10,16 @@ import { organization } from "@/db/schema";
 import { auth } from "@/lib/auth";
 import {
   canOrgRolePerform,
+  canReadonlyPreviewPerform,
   canSandboxPerform,
   normalizeOrgRole,
   sanitizeCallbackUrl,
   type OrgRole,
   type WorkspaceCapability,
 } from "@/lib/permissions";
+
+const CRAWLER_UA_RE =
+  /bot|crawler|spider|slurp|facebookexternalhit|twitterbot|slackbot|discordbot|whatsapp|linkedinbot|embedly|quora|pinterest|bingpreview|google-inspectiontool/i;
 
 export type OrgWorkspaceContext = {
   kind: "org";
@@ -39,7 +43,15 @@ export type SandboxWorkspaceContext = {
   expiresAt: Date;
 };
 
-export type WorkspaceContext = OrgWorkspaceContext | SandboxWorkspaceContext;
+export type ReadonlyPreviewContext = {
+  kind: "readonly_preview";
+  tenantKey: string;
+};
+
+export type WorkspaceContext =
+  | OrgWorkspaceContext
+  | SandboxWorkspaceContext
+  | ReadonlyPreviewContext;
 
 export class AuthorizationError extends Error {
   readonly status: number;
@@ -100,11 +112,21 @@ export const resolveWorkspaceContext = cache(async (): Promise<WorkspaceContext 
 
 /**
  * Use in Server Components for instant zero-auth sandbox entry or active org load.
- * Redirects through /api/sandbox/bootstrap if neither session nor valid sr_sandbox cookie exists.
+ * Search crawlers and link unfurlers receive a zero-write readonly_preview context
+ * so bots never mint sandbox rows in Postgres.
  */
 export async function requireWorkspaceOrBootstrap(currentPath = "/"): Promise<WorkspaceContext> {
   const ctx = await resolveWorkspaceContext();
   if (ctx) return ctx;
+
+  const reqHeaders = await headers();
+  const ua = reqHeaders.get("user-agent") ?? "";
+  if (CRAWLER_UA_RE.test(ua) && !ua.includes("HeadlessChrome")) {
+    return {
+      kind: "readonly_preview",
+      tenantKey: "readonly_preview",
+    };
+  }
 
   const safeNext = sanitizeCallbackUrl(currentPath, "/");
   redirect(`/api/sandbox/bootstrap?next=${encodeURIComponent(safeNext)}`);
@@ -113,9 +135,11 @@ export async function requireWorkspaceOrBootstrap(currentPath = "/"): Promise<Wo
 /**
  * Use in Server Actions & Route Handlers where redirecting is inappropriate.
  */
-export async function requireWorkspaceContext(): Promise<WorkspaceContext> {
+export async function requireWorkspaceContext(): Promise<
+  OrgWorkspaceContext | SandboxWorkspaceContext
+> {
   const ctx = await resolveWorkspaceContext();
-  if (!ctx) {
+  if (!ctx || ctx.kind === "readonly_preview") {
     throw new AuthorizationError(
       "Active workspace session or sandbox cookie required.",
       401,
@@ -140,6 +164,17 @@ export function assertCapability(
     return;
   }
 
+  if (ctx.kind === "readonly_preview") {
+    if (!canReadonlyPreviewPerform(capability)) {
+      throw new AuthorizationError(
+        "Read-only preview cannot execute mutations.",
+        403,
+        "READONLY_PREVIEW"
+      );
+    }
+    return;
+  }
+
   if (!canSandboxPerform(capability)) {
     throw new AuthorizationError(
       `Sign in to an organization with admin permissions to perform '${capability}'.`,
@@ -149,10 +184,6 @@ export function assertCapability(
   }
 }
 
-/**
- * Verifies an external @spanrail/sdk Bearer API key (sr_live_*) via @better-auth/api-key.
- * Strictly resolves org ownership from the verified DB key record — never falls back to cookies.
- */
 export async function verifyOrgApiKeyHeader(
   authorizationHeader: string | null
 ): Promise<{ orgId: string; keyId: string; keyName: string | null } | null> {

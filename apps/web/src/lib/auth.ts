@@ -1,56 +1,36 @@
 import "server-only";
 import { apiKey } from "@better-auth/api-key";
 import { drizzleAdapter } from "@better-auth/drizzle-adapter";
-import { checkout, polar, portal, webhooks } from "@polar-sh/better-auth";
+import { polar, portal, webhooks } from "@polar-sh/better-auth";
 import { betterAuth } from "better-auth";
 import { nextCookies } from "better-auth/next-js";
 import { organization } from "better-auth/plugins";
 import { ensureOrgDefaults } from "@/dal/org";
 import { db } from "@/db";
 import * as schema from "@/db/schema";
-import { getAppBaseUrl } from "@/lib/env";
+import {
+  getAppBaseUrl,
+  getBetterAuthSecret,
+  getPolarWebhookSecretOrNull,
+  getTrustedOrigins,
+} from "@/lib/env";
 import { ac, roles } from "@/lib/permissions";
 import {
   deriveWebhookIdFromPayload,
-  getPolarProducts,
-  getPolarWebhookSecret,
+  getPolarCore,
   isPolarConfigured,
-  polarClient,
   processPolarWebhookIdempotently,
 } from "@/lib/polar";
 
-function buildTrustedOrigins(): string[] {
-  const origins = new Set<string>([
-    "http://localhost:3000",
-    "http://127.0.0.1:3000",
-  ]);
-  const candidates = [
-    process.env.BETTER_AUTH_URL,
-    process.env.NEXT_PUBLIC_APP_URL,
-    process.env.VERCEL_URL ? `https://${process.env.VERCEL_URL}` : undefined,
-    process.env.VERCEL_BRANCH_URL ? `https://${process.env.VERCEL_BRANCH_URL}` : undefined,
-    process.env.VERCEL_PROJECT_PRODUCTION_URL
-      ? `https://${process.env.VERCEL_PROJECT_PRODUCTION_URL}`
-      : undefined,
-  ];
-  for (const candidate of candidates) {
-    if (candidate && candidate.length > 0) {
-      origins.add(candidate.replace(/\/$/, ""));
-    }
-  }
-  return Array.from(origins);
-}
-
 const githubClientId = process.env.GITHUB_CLIENT_ID?.trim();
 const githubClientSecret = process.env.GITHUB_CLIENT_SECRET?.trim();
-
-const polarProducts = getPolarProducts();
+const verifiedWebhookSecret = getPolarWebhookSecretOrNull();
 
 export const auth = betterAuth({
   appName: "Spanrail Cloud",
   baseURL: getAppBaseUrl(),
-  secret: process.env.BETTER_AUTH_SECRET || "spanrail_dev_only_fallback_secret_change_me",
-  trustedOrigins: buildTrustedOrigins(),
+  secret: getBetterAuthSecret(),
+  trustedOrigins: getTrustedOrigins(),
   database: drizzleAdapter(db, {
     provider: "pg",
     schema: {
@@ -58,6 +38,7 @@ export const auth = betterAuth({
       session: schema.session,
       account: schema.account,
       verification: schema.verification,
+      rateLimit: schema.rateLimit,
       organization: schema.organization,
       member: schema.member,
       invitation: schema.invitation,
@@ -70,9 +51,22 @@ export const auth = betterAuth({
       invitationRelations: schema.invitationRelations,
     },
   }),
+  rateLimit: {
+    enabled: true,
+    storage: "database",
+    window: 60,
+    max: 100,
+    customRules: {
+      "/sign-in/email": { window: 60, max: 10 },
+      "/sign-up/email": { window: 60, max: 5 },
+    },
+  },
   advanced: {
     database: {
       joins: true,
+    },
+    ipAddress: {
+      ipAddressHeaders: ["x-vercel-forwarded-for", "x-real-ip"],
     },
   },
   emailAndPassword: {
@@ -111,30 +105,26 @@ export const auth = betterAuth({
       },
     }),
     polar({
-      client: polarClient,
+      client: getPolarCore(),
       createCustomerOnSignUp: isPolarConfigured(),
       use: [
         portal({
           returnUrl: `${getAppBaseUrl()}/billing`,
         }),
-        webhooks({
-          secret: getPolarWebhookSecret(),
-          onPayload: async (payload) => {
-            const eventType = typeof payload.type === "string" ? payload.type : "unknown";
-            const webhookId = deriveWebhookIdFromPayload(eventType, payload.data);
-            await processPolarWebhookIdempotently({
-              webhookId,
-              eventType,
-              payload: payload as unknown as Record<string, unknown>,
-            });
-          },
-        }),
-        ...(polarProducts.length > 0
+        // Only register Polar webhooks endpoint when a real signing secret is configured
+        ...(verifiedWebhookSecret
           ? [
-              checkout({
-                products: polarProducts,
-                successUrl: "/billing?checkout_id={CHECKOUT_ID}",
-                authenticatedUsersOnly: true,
+              webhooks({
+                secret: verifiedWebhookSecret,
+                onPayload: async (payload) => {
+                  const eventType = typeof payload.type === "string" ? payload.type : "unknown";
+                  const webhookId = deriveWebhookIdFromPayload(eventType, payload.data);
+                  await processPolarWebhookIdempotently({
+                    webhookId,
+                    eventType,
+                    payload: payload as unknown as Record<string, unknown>,
+                  });
+                },
               }),
             ]
           : []),

@@ -1,7 +1,7 @@
 import "server-only";
 import { desc, eq, or } from "drizzle-orm";
 import { z } from "zod";
-import { assertCapability, type WorkspaceContext } from "@/dal/context";
+import { assertCapability, AuthorizationError, type WorkspaceContext } from "@/dal/context";
 import {
   getTenantPolicy,
   incrementSandboxWriteCount,
@@ -36,6 +36,9 @@ export async function updateTenantPolicy(
   patch: UpdatePolicyPatch
 ): Promise<GuardrailPolicyConfig> {
   assertCapability(ctx, "policy:update");
+  if (ctx.kind === "readonly_preview") {
+    throw new AuthorizationError("Read-only preview cannot update policies.", 403);
+  }
 
   const current = await getTenantPolicy(ctx);
   const isTogglingSimModeOnly =
@@ -122,6 +125,20 @@ export async function updateTenantPolicy(
 
 export async function getBillingSnapshot(ctx: WorkspaceContext) {
   assertCapability(ctx, "billing:read");
+
+  if (ctx.kind === "readonly_preview") {
+    const now = new Date();
+    return {
+      mode: "sandbox" as const,
+      planSlug: "free",
+      subscriptionStatus: "active",
+      monthlyTraceLimit: 250,
+      tracesUsedPeriod: 0,
+      periodStart: now.toISOString(),
+      periodEnd: new Date(now.getTime() + 24 * 3600_000).toISOString(),
+      webhookEvents: [],
+    };
+  }
 
   if (ctx.kind === "org") {
     const [meter] = await db

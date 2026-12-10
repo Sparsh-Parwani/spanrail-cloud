@@ -28,87 +28,129 @@ async function capturePlan(
 async function main() {
   const { db, pool } = createDirectDb();
   try {
-    const exec = (q: ReturnType<typeof sql>) =>
-      db.execute<{ "QUERY PLAN": string }>(q);
+    const exec = (q: ReturnType<typeof sql>) => db.execute<{ "QUERY PLAN": string }>(q);
+
+    await db.execute(sql`ANALYZE traces`);
+    await db.execute(sql`ANALYZE hitl_checkpoints`);
 
     const versionRes = await db.execute<{ version: string }>(sql`SELECT version()`);
     const pgVersion = versionRes.rows[0]?.version ?? "PostgreSQL";
+    const sinceIso = new Date(Date.now() - 60_000).toISOString();
 
     const plans = [
       await capturePlan(
-        "1. Sandbox 10,000-Row Hybrid CTE Keyset Page Fetch (LIMIT 100)",
-        "idx_traces_fixture_keyset (started_at DESC, id DESC) WHERE is_fixture_base = true + idx_traces_sandbox_keyset",
+        "1. Sandbox 10,000-Row Pushed-Down Hybrid CTE Keyset Fetch (LIMIT 101, Zero Seq Scan)",
+        "idx_traces_fixture_keyset + idx_traces_sandbox_keyset + pk_sandbox_trace_overrides",
         sql`
           EXPLAIN (ANALYZE, BUFFERS)
-          WITH merged AS (
-            SELECT
-              t.id, t.external_trace_id, t.service_name, t.status, t.guardrail_hit,
-              t.latency_ms, t.cost_microcents, t.starred, t.reviewed, t.started_at
-            FROM traces t
-            WHERE t.sandbox_id = ${DUMMY_SANDBOX_UUID}::uuid
+          WITH top_candidates AS (
+            (
+              SELECT
+                t.id, t.external_trace_id, t.service_name, t.status, t.guardrail_hit,
+                t.latency_ms, t.cost_microcents, t.starred, t.reviewed, t.started_at, t.is_fixture_base
+              FROM traces t
+              WHERE t.sandbox_id = ${DUMMY_SANDBOX_UUID}::uuid
+              ORDER BY t.started_at DESC, t.id DESC
+              LIMIT 101
+            )
             UNION ALL
-            SELECT
-              t.id, t.external_trace_id, t.service_name, t.status, t.guardrail_hit,
-              t.latency_ms, t.cost_microcents,
-              COALESCE(o.starred, t.starred) AS starred,
-              COALESCE(o.reviewed, t.reviewed) AS reviewed,
-              t.started_at
-            FROM traces t
-            LEFT JOIN sandbox_trace_overrides o
-              ON o.trace_id = t.id AND o.sandbox_id = ${DUMMY_SANDBOX_UUID}::uuid
-            WHERE t.is_fixture_base = true
-              AND COALESCE(o.deleted, false) = false
+            (
+              SELECT
+                t.id, t.external_trace_id, t.service_name, t.status, t.guardrail_hit,
+                t.latency_ms, t.cost_microcents, t.starred, t.reviewed, t.started_at, t.is_fixture_base
+              FROM traces t
+              WHERE t.is_fixture_base = true
+                AND NOT EXISTS (
+                  SELECT 1
+                  FROM sandbox_trace_overrides o
+                  WHERE o.sandbox_id = ${DUMMY_SANDBOX_UUID}::uuid
+                    AND o.trace_id = t.id
+                    AND o.deleted = true
+                )
+              ORDER BY t.started_at DESC, t.id DESC
+              LIMIT 101
+            )
+          ),
+          page_rows AS (
+            SELECT *
+            FROM top_candidates t
+            ORDER BY t.started_at DESC, t.id DESC
+            LIMIT 101
           )
-          SELECT *
-          FROM merged
-          ORDER BY started_at DESC, id DESC
-          LIMIT 100
+          SELECT
+            p.id, p.external_trace_id, p.service_name, p.status, p.latency_ms, p.cost_microcents,
+            CASE WHEN p.is_fixture_base THEN COALESCE(o.starred, p.starred) ELSE p.starred END AS starred,
+            CASE WHEN p.is_fixture_base THEN COALESCE(o.reviewed, p.reviewed) ELSE p.reviewed END AS reviewed,
+            p.started_at
+          FROM page_rows p
+          LEFT JOIN sandbox_trace_overrides o
+            ON p.is_fixture_base = true AND o.sandbox_id = ${DUMMY_SANDBOX_UUID}::uuid AND o.trace_id = p.id
+          ORDER BY p.started_at DESC, p.id DESC
         `,
         exec
       ),
       await capturePlan(
-        "2. Sandbox Faceted Filter (status = 'blocked' AND service_name = 'refund-agent', LIMIT 100)",
+        "2. Sandbox Faceted Filter (status = 'blocked' AND service_name = 'refund-agent', LIMIT 101)",
         "idx_traces_status_svc (status, service_name, started_at DESC, id DESC)",
         sql`
           EXPLAIN (ANALYZE, BUFFERS)
           SELECT t.id, t.external_trace_id, t.started_at, t.latency_ms, t.cost_microcents
           FROM traces t
-          LEFT JOIN sandbox_trace_overrides o
-            ON o.trace_id = t.id AND o.sandbox_id = ${DUMMY_SANDBOX_UUID}::uuid
           WHERE t.is_fixture_base = true
             AND t.status = 'blocked'
             AND t.service_name = 'refund-agent'
-            AND COALESCE(o.deleted, false) = false
+            AND NOT EXISTS (
+              SELECT 1
+              FROM sandbox_trace_overrides o
+              WHERE o.sandbox_id = ${DUMMY_SANDBOX_UUID}::uuid
+                AND o.trace_id = t.id
+                AND o.deleted = true
+            )
           ORDER BY t.started_at DESC, t.id DESC
-          LIMIT 100
+          LIMIT 101
         `,
         exec
       ),
       await capturePlan(
-        "3. Signed-In Organization Trace Lookup (LIMIT 100)",
-        "idx_traces_org_keyset (org_id, started_at DESC, id DESC) WHERE org_id IS NOT NULL",
+        "3. Signed-In Organization Faceted Trace Lookup (LIMIT 101)",
+        "idx_traces_org_status_svc (org_id, status, service_name, started_at DESC, id DESC)",
         sql`
           EXPLAIN (ANALYZE, BUFFERS)
           SELECT id, external_trace_id, service_name, status, started_at, latency_ms, cost_microcents
           FROM traces
           WHERE org_id = ${DUMMY_ORG_ID}
+            AND status = 'ok'
+            AND service_name = 'refund-agent'
           ORDER BY started_at DESC, id DESC
-          LIMIT 100
+          LIMIT 101
         `,
         exec
       ),
       await capturePlan(
-        "4. SSE HITL Cursor Poll (seq > 0, LIMIT 50)",
-        "idx_hitl_sandbox_state_seq (sandbox_id, state, seq DESC) WHERE sandbox_id IS NOT NULL",
+        "4. Actual SSE HITL Delta Poll (getHitlCheckpointsDelta: seq > $1 OR updated_at > $2)",
+        "idx_hitl_sandbox_updated_seq (sandbox_id, updated_at DESC, seq DESC) WHERE sandbox_id IS NOT NULL",
         sql`
           EXPLAIN (ANALYZE, BUFFERS)
           SELECT id, seq, state, agent_name, tool_name, updated_at
           FROM hitl_checkpoints
           WHERE sandbox_id = ${DUMMY_SANDBOX_UUID}::uuid
-            AND state = 'PENDING_APPROVAL'
-            AND seq > 0
-          ORDER BY seq DESC
+            AND (seq > 0 OR updated_at > ${sinceIso}::timestamptz)
+          ORDER BY updated_at DESC, seq DESC
           LIMIT 50
+        `,
+        exec
+      ),
+      await capturePlan(
+        "5. Trigram Substring Search (ILIKE '%refund%', LIMIT 101)",
+        "idx_traces_svc_trgm / idx_traces_ext_trgm / idx_traces_model_trgm (pg_trgm GIN)",
+        sql`
+          EXPLAIN (ANALYZE, BUFFERS)
+          SELECT id, external_trace_id, service_name, model, started_at
+          FROM traces
+          WHERE is_fixture_base = true
+            AND (external_trace_id ILIKE '%tr_fx_0099%' OR service_name ILIKE '%tr_fx_0099%' OR model ILIKE '%tr_fx_0099%')
+          ORDER BY started_at DESC, id DESC
+          LIMIT 101
         `,
         exec
       ),

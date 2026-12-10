@@ -1,7 +1,7 @@
 import { expect, test } from "@playwright/test";
 
 test.describe("Spanrail Cloud E2E release gate", () => {
-  test("1. Health check & zero-auth isolated sandbox boot with 10k ledger, URL filter persistence & waterfall", async ({
+  test("1. Health check, zero-auth sandbox boot, 10k ledger, URL filter persistence, bad query resilience & waterfall", async ({
     page,
     request,
   }) => {
@@ -12,9 +12,17 @@ test.describe("Spanrail Cloud E2E release gate", () => {
     expect(healthJson.db).toBe("connected");
     expect(healthJson.fixtureRows).toBeGreaterThanOrEqual(10_000);
 
-    await page.goto("/");
+    // Malformed query param must never 500-crash /
+    const badRouteRes = await page.goto("/?status=invalid_bogus");
+    expect(badRouteRes?.status()).toBeLessThan(500);
     await expect(page.getByRole("heading", { name: "Agent traces" })).toBeVisible();
+
+    await page.goto("/");
     await expect(page.getByText(/Showing \d+ of 10,00\d traces/i)).toBeVisible();
+
+    // Malformed pagination cursor on API must cleanly return 400 (never 500)
+    const badCursorRes = await page.request.get("/api/v1/traces?cursor=not_valid_base64");
+    expect(badCursorRes.status()).toBe(400);
 
     await page.getByRole("button", { name: "Blocked", exact: true }).click();
     await expect(page).toHaveURL(/status=blocked/);
@@ -87,32 +95,93 @@ test.describe("Spanrail Cloud E2E release gate", () => {
     await expect(page.getByText(/Simulated server failure disabled/i)).toBeVisible();
   });
 
-  test("4. Cross-sandbox IDOR rejection & invalid API key 401 defense", async ({ browser }) => {
+  test("4. Cross-sandbox IDOR, Idempotency-Key deduplication, OTLP GenAI ingest & external HITL SSRF block", async ({
+    browser,
+  }) => {
     const ctxA = await browser.newContext();
     const pageA = await ctxA.newPage();
     await pageA.goto("/");
 
+    const idemKey = `e2e_idem_${Date.now()}`;
+    const ingestPayload = {
+      traces: [
+        {
+          serviceName: "refund-agent",
+          environment: "sandbox",
+          model: "gemini-3.8-flash",
+          provider: "google",
+          status: "ok",
+          latencyMs: 215,
+          tokensIn: 300,
+          tokensOut: 90,
+        },
+      ],
+    };
+
     const ingestRes = await ctxA.request.post("/api/v1/traces", {
-      data: {
-        traces: [
-          {
-            serviceName: "refund-agent",
-            environment: "sandbox",
-            model: "gemini-3.8-flash",
-            provider: "google",
-            status: "ok",
-            latencyMs: 215,
-            tokensIn: 300,
-            tokensOut: 90,
-          },
-        ],
-      },
+      headers: { "Idempotency-Key": idemKey },
+      data: ingestPayload,
     });
     expect(ingestRes.status()).toBe(201);
     const { traceIds } = (await ingestRes.json()) as { traceIds: string[] };
     const privateTraceId = traceIds[0]!;
     expect(privateTraceId).toBeTruthy();
 
+    // Replay with identical Idempotency-Key -> deduplicated (200, insertedCount = 0)
+    const replayRes = await ctxA.request.post("/api/v1/traces", {
+      headers: { "Idempotency-Key": idemKey },
+      data: ingestPayload,
+    });
+    expect(replayRes.status()).toBe(200);
+    const replayJson = (await replayRes.json()) as { deduplicated: boolean; insertedCount: number };
+    expect(replayJson.deduplicated).toBe(true);
+    expect(replayJson.insertedCount).toBe(0);
+
+    // OTLP/HTTP GenAI ingestion succeeds cleanly
+    const otlpRes = await ctxA.request.post("/api/v1/otlp/v1/traces", {
+      data: {
+        resourceSpans: [
+          {
+            resource: { attributes: [{ key: "service.name", value: { stringValue: "otel-e2e" } }] },
+            scopeSpans: [
+              {
+                spans: [
+                  {
+                    traceId: `e2eotlp${Date.now()}`,
+                    spanId: "00f067aa0ba902b7",
+                    name: "chat gemini-3.8-flash",
+                    startTimeUnixNano: String(Date.now() * 1_000_000),
+                    endTimeUnixNano: String((Date.now() + 240) * 1_000_000),
+                    attributes: [
+                      { key: "gen_ai.operation.name", value: { stringValue: "chat" } },
+                      { key: "gen_ai.provider.name", value: { stringValue: "google" } },
+                      { key: "gen_ai.request.model", value: { stringValue: "gemini-3.8-flash" } },
+                      { key: "gen_ai.usage.input_tokens", value: { intValue: 400 } },
+                      { key: "gen_ai.usage.output_tokens", value: { intValue: 120 } },
+                    ],
+                  },
+                ],
+              },
+            ],
+          },
+        ],
+      },
+    });
+    expect(otlpRes.status()).toBe(200);
+
+    // External HITL API rejects SSRF cloud-metadata callbackUrl with 400
+    const ssrfRes = await ctxA.request.post("/api/v1/hitl/checkpoints", {
+      data: {
+        agentName: "refund-agent",
+        toolName: "issue_refund",
+        riskReason: "SSRF test",
+        proposedPayload: { amount_cents: 60000 },
+        callbackUrl: "https://169.254.169.254/latest/meta-data/",
+      },
+    });
+    expect(ssrfRes.status()).toBe(400);
+
+    // Separate sandbox context B cannot read A's private trace (IDOR 404)
     const ctxB = await browser.newContext();
     const pageB = await ctxB.newPage();
     await pageB.goto("/");
@@ -120,19 +189,10 @@ test.describe("Spanrail Cloud E2E release gate", () => {
     const idorRead = await ctxB.request.get(`/api/v1/traces/${privateTraceId}/spans`);
     expect(idorRead.status()).toBe(404);
 
+    // Forged Bearer sr_live_* token rejected with 401
     const badKeyRes = await ctxB.request.post("/api/v1/traces", {
       headers: { Authorization: "Bearer sr_live_forged_invalid_token_12345" },
-      data: {
-        traces: [
-          {
-            serviceName: "refund-agent",
-            model: "gemini-3.8-flash",
-            provider: "google",
-            status: "ok",
-            latencyMs: 100,
-          },
-        ],
-      },
+      data: ingestPayload,
     });
     expect(badKeyRes.status()).toBe(401);
 

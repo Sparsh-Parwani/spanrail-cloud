@@ -8,12 +8,15 @@ import {
   Check,
   CheckCircle2,
   Copy,
+  FlaskConical,
   Loader2,
   ShieldAlert,
   Star,
   X,
 } from "lucide-react";
 import { useState } from "react";
+import { toast } from "sonner";
+import { promoteTraceToEvalAction } from "@/app/actions";
 import type { SpanDto, TraceRowDto } from "@/dal/traces";
 import {
   formatConfidence,
@@ -65,7 +68,7 @@ function getSpanKindStyle(kind: string): { barClass: string; badgeClass: string 
 }
 
 function highlightRedactedTokens(text: string) {
-  const parts = text.split(/(\[REDACTED_PII(?::[A-Z]+)?\])/g);
+  const parts = text.split(/(\[REDACTED_PII(?::[A-Z_]+)?\])/g);
   return parts.map((part, idx) =>
     part.startsWith("[REDACTED_PII") ? (
       <span
@@ -130,6 +133,7 @@ function InspectorBody({
   canAnnotate,
 }: InspectorProps & { traceId: string }) {
   const [selectedSpanId, setSelectedSpanId] = useState<string | null>(null);
+  const [promotingEval, setPromotingEval] = useState(false);
 
   const { data, isLoading, isError, refetch } = useQuery<{
     trace: TraceRowDto;
@@ -148,8 +152,7 @@ function InspectorBody({
 
   const trace = data?.trace;
   const spanList = data?.spans ?? [];
-  const activeSpan =
-    spanList.find((s) => s.id === selectedSpanId) ?? spanList[0] ?? null;
+  const activeSpan = spanList.find((s) => s.id === selectedSpanId) ?? spanList[0] ?? null;
 
   const totalMs = Math.max(
     1,
@@ -162,14 +165,27 @@ function InspectorBody({
   const guardrailLabel = trace ? getGuardrailLabel(trace.guardrailHit) : null;
   const rawJsonString = activeSpan ? JSON.stringify(activeSpan, null, 2) : "{}";
 
-  const beforePreview =
-    typeof activeSpan?.attributes?.before_preview === "string"
-      ? activeSpan.attributes.before_preview
-      : null;
-  const afterPreview =
-    typeof activeSpan?.attributes?.after_preview === "string"
-      ? activeSpan.attributes.after_preview
-      : null;
+  const piiReceipt = activeSpan?.attributes?._pii_receipt as
+    | {
+        total_redactions?: number;
+        redacted_fields?: string[];
+        detectors?: Record<string, number>;
+      }
+    | undefined;
+
+  const handlePromoteEval = async () => {
+    if (!trace || promotingEval) return;
+    setPromotingEval(true);
+    const res = await promoteTraceToEvalAction({ traceId: trace.id });
+    setPromotingEval(false);
+    if (!res.ok) {
+      toast.error("Unable to add trace to eval dataset", { description: res.error });
+      return;
+    }
+    toast.success("Promoted trace to /evals dataset", {
+      description: res.data.title,
+    });
+  };
 
   return (
     <div
@@ -179,7 +195,6 @@ function InspectorBody({
           : "flex h-full flex-col bg-[var(--bg-surface-solid)]"
       }
     >
-      {/* Inspector Header */}
       <div className="flex shrink-0 items-start justify-between gap-3 border-b border-[var(--border-whisper)] px-4 py-3">
         <div className="min-w-0 space-y-1">
           <div className="flex flex-wrap items-center gap-2">
@@ -214,7 +229,6 @@ function InspectorBody({
         </button>
       </div>
 
-      {/* Optimistic Action Bar + Summary Metrics */}
       {trace ? (
         <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-[var(--border-whisper)] bg-[var(--bg-canvas)] px-4 py-2.5">
           <div className="flex items-center gap-3 font-mono text-[12px] tabular-telemetry">
@@ -230,7 +244,7 @@ function InspectorBody({
             </span>
           </div>
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex flex-wrap items-center gap-1.5">
             <button
               type="button"
               disabled={!canAnnotate}
@@ -261,13 +275,22 @@ function InspectorBody({
               }
             >
               <CheckCircle2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-              <span>{trace.reviewed ? "Reviewed" : "Mark reviewed"}</span>
+              <span>{trace.reviewed ? "Reviewed" : "Reviewed"}</span>
+            </button>
+
+            <button
+              type="button"
+              disabled={!canAnnotate || promotingEval}
+              onClick={() => void handlePromoteEval()}
+              className="inline-flex min-h-[36px] items-center gap-1.5 rounded border border-[rgba(76,192,230,0.32)] bg-[var(--accent-brand-badge-bg)] px-2.5 text-[12px] font-medium text-[var(--accent-brand-text)] active:scale-[0.97] disabled:opacity-50"
+            >
+              <FlaskConical className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <span>{promotingEval ? "Adding…" : "Add to evals"}</span>
             </button>
           </div>
         </div>
       ) : null}
 
-      {/* Scrollable Body */}
       <div className="min-h-0 flex-1 overflow-y-auto px-4 py-3">
         {isLoading ? (
           <div className="flex items-center justify-center gap-2 py-12 text-[13px] text-[var(--ink-secondary)]">
@@ -287,7 +310,6 @@ function InspectorBody({
           </div>
         ) : (
           <div className="space-y-4">
-            {/* Waterfall Span Tree */}
             <section aria-label="Execution span waterfall">
               <div className="mb-2 flex items-center justify-between text-[11px] text-[var(--ink-muted)]">
                 <span>Execution waterfall ({spanList.length} spans)</span>
@@ -335,7 +357,6 @@ function InspectorBody({
                           </span>
                         </span>
 
-                        {/* GPU-composited timeline bar (translate3d + scaleX, zero width/left anims) */}
                         <span
                           className="relative mt-2 block h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-subtle)]"
                           aria-hidden="true"
@@ -362,7 +383,6 @@ function InspectorBody({
               </ul>
             </section>
 
-            {/* Span Details Tabs (@base-ui/react/tabs) */}
             {activeSpan ? (
               <section aria-label="Selected span details" className="border-t border-[var(--border-whisper)] pt-3">
                 <Tabs.Root defaultValue="payload">
@@ -388,20 +408,34 @@ function InspectorBody({
                   </Tabs.List>
 
                   <Tabs.Panel value="payload" className="mt-3 space-y-2.5">
-                    {beforePreview && afterPreview ? (
+                    {piiReceipt && (piiReceipt.total_redactions ?? 0) > 0 ? (
                       <div className="space-y-2 rounded-lg border border-[rgba(242,153,74,0.28)] bg-[var(--bg-canvas)] p-3">
-                        <div className="flex items-center gap-1.5 text-[11px] font-medium text-[var(--accent-spark)]">
-                          <ShieldAlert className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                          <span>Inline PII redaction diff</span>
+                        <div className="flex items-center justify-between gap-2 text-[11px] font-medium text-[var(--accent-spark)]">
+                          <span className="inline-flex items-center gap-1.5">
+                            <ShieldAlert className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                            <span>Inline PII redaction receipt (zero raw PII persisted)</span>
+                          </span>
+                          <span className="tabular-telemetry font-mono">
+                            {piiReceipt.total_redactions} masked
+                          </span>
                         </div>
-                        <div className="space-y-1.5 font-mono text-[11px]">
-                          <p className="rounded bg-[var(--status-fail-badge-bg)] p-2 text-[var(--status-fail)] break-words">
-                            - {beforePreview}
-                          </p>
-                          <p className="rounded bg-[var(--status-pass-badge-bg)] p-2 text-[var(--status-pass)] break-words">
-                            + {highlightRedactedTokens(afterPreview)}
-                          </p>
+                        <div className="flex flex-wrap gap-1.5 font-mono text-[11px]">
+                          {Object.entries(piiReceipt.detectors ?? {})
+                            .filter(([, count]) => count > 0)
+                            .map(([det, count]) => (
+                              <span
+                                key={det}
+                                className="rounded bg-[var(--accent-spark-badge-bg)] px-2 py-0.5 text-[var(--accent-spark)]"
+                              >
+                                {det}: {count}
+                              </span>
+                            ))}
                         </div>
+                        {piiReceipt.redacted_fields && piiReceipt.redacted_fields.length > 0 ? (
+                          <p className="font-mono text-[11px] text-[var(--ink-secondary)]">
+                            Fields: {piiReceipt.redacted_fields.join(", ")}
+                          </p>
+                        ) : null}
                       </div>
                     ) : null}
 
@@ -410,18 +444,20 @@ function InspectorBody({
                         Sanitized span attributes
                       </p>
                       <dl className="space-y-2">
-                        {Object.entries(activeSpan.attributes).map(([key, val]) => {
-                          const formattedVal =
-                            typeof val === "string" ? val : JSON.stringify(val);
-                          return (
-                            <div key={key} className="grid grid-cols-[112px_1fr] gap-2 text-[12px]">
-                              <dt className="truncate font-mono text-[var(--ink-muted)]">{key}</dt>
-                              <dd className="break-all font-mono text-[var(--ink-primary)]">
-                                {highlightRedactedTokens(formattedVal)}
-                              </dd>
-                            </div>
-                          );
-                        })}
+                        {Object.entries(activeSpan.attributes)
+                          .filter(([key]) => key !== "_pii_receipt")
+                          .map(([key, val]) => {
+                            const formattedVal =
+                              typeof val === "string" ? val : JSON.stringify(val);
+                            return (
+                              <div key={key} className="grid grid-cols-[120px_1fr] gap-2 text-[12px]">
+                                <dt className="truncate font-mono text-[var(--ink-muted)]">{key}</dt>
+                                <dd className="break-all font-mono text-[var(--ink-primary)]">
+                                  {highlightRedactedTokens(formattedVal)}
+                                </dd>
+                              </div>
+                            );
+                          })}
                         {Object.keys(activeSpan.attributes).length === 0 ? (
                           <p className="text-[12px] text-[var(--ink-muted)]">
                             No attributes recorded on this span.

@@ -134,7 +134,9 @@ function HitlDecisionPane({
   const isPending = checkpoint.state === "PENDING_APPROVAL";
   const badge = getCheckpointStateBadge(checkpoint.state);
 
-  const parsedEdit = useMemo<{ ok: true; value: Record<string, unknown> } | { ok: false; error: string }>(() => {
+  const parsedEdit = useMemo<
+    { ok: true; value: Record<string, unknown> } | { ok: false; error: string }
+  >(() => {
     try {
       const parsed: unknown = JSON.parse(editDraft);
       if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
@@ -167,7 +169,6 @@ function HitlDecisionPane({
           : "flex h-full flex-col bg-[var(--bg-surface-solid)]"
       }
     >
-      {/* Header */}
       <div className="flex shrink-0 items-start justify-between gap-3 border-b border-[var(--border-whisper)] px-4 py-3">
         <div className="min-w-0 space-y-1">
           <div className="flex flex-wrap items-center gap-2">
@@ -176,6 +177,9 @@ function HitlDecisionPane({
             </h2>
             <span className={`rounded px-1.5 py-0.5 font-mono text-[11px] ${badge.className}`}>
               {badge.label}
+            </span>
+            <span className="rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--ink-secondary)]">
+              {checkpoint.sourceKind === "sdk" ? "External SDK" : "Demo simulation"}
             </span>
             {checkpoint.irreversible ? (
               <span className="inline-flex items-center gap-1 rounded bg-[var(--status-fail-badge-bg)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--status-fail)]">
@@ -211,9 +215,7 @@ function HitlDecisionPane({
         </div>
       </div>
 
-      {/* Scrollable Body */}
       <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-4">
-        {/* Risk Rationale Banner */}
         <div className="rounded-lg border border-[rgba(242,153,74,0.3)] bg-[var(--accent-spark-badge-bg)] p-3.5">
           <div className="flex items-start gap-2.5">
             <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-[var(--accent-spark)]" aria-hidden="true" />
@@ -228,7 +230,6 @@ function HitlDecisionPane({
           </div>
         </div>
 
-        {/* Spend Impact vs Policy & Confidence Gauge */}
         <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
           <div className="rounded-lg border border-[var(--border-whisper)] bg-[var(--bg-canvas)] p-3">
             <div className="flex items-center justify-between text-[11px]">
@@ -277,7 +278,6 @@ function HitlDecisionPane({
           </div>
         </div>
 
-        {/* Proposed Payload / Structured Diff Editor */}
         <section aria-label="Tool call payload" className="space-y-2">
           <div className="flex items-center justify-between gap-2">
             <h3 className="text-[12px] font-medium text-[var(--ink-secondary)]">
@@ -389,7 +389,6 @@ function HitlDecisionPane({
           )}
         </section>
 
-        {/* Reject & Bounded Retry Panel */}
         {actionMode === "reject" && isPending ? (
           <section className="space-y-2.5 rounded-lg border border-[rgba(248,113,113,0.35)] bg-[var(--bg-canvas)] p-3.5">
             <label className="block space-y-1.5">
@@ -427,7 +426,6 @@ function HitlDecisionPane({
           </section>
         ) : null}
 
-        {/* Persisted Execution Result (Completed / Historical) */}
         {checkpoint.executionResult ? (
           <section className="space-y-2 rounded-lg border border-[rgba(52,211,153,0.28)] bg-[var(--bg-canvas)] p-3.5">
             <div className="flex items-center justify-between gap-2">
@@ -453,7 +451,6 @@ function HitlDecisionPane({
         ) : null}
       </div>
 
-      {/* Bottom Sticky Decision Action Bar (Pending items only) */}
       {isPending ? (
         <div className="shrink-0 border-t border-[var(--border-whisper)] bg-[var(--bg-canvas)] px-4 py-3">
           {!canDecide ? (
@@ -471,7 +468,7 @@ function HitlDecisionPane({
                 <Check className="h-4 w-4 shrink-0" aria-hidden="true" />
                 <span>Approve</span>
                 <kbd className="hidden rounded bg-[rgba(5,11,15,0.2)] px-1 py-0.5 font-mono text-[10px] lg:inline-block">
-                  A
+                  Alt+A
                 </kbd>
               </button>
 
@@ -487,7 +484,7 @@ function HitlDecisionPane({
                 <Pencil className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                 <span>Edit payload</span>
                 <kbd className="hidden rounded bg-[rgba(5,11,15,0.35)] px-1 py-0.5 font-mono text-[10px] lg:inline-block">
-                  E
+                  Alt+E
                 </kbd>
               </button>
 
@@ -500,7 +497,7 @@ function HitlDecisionPane({
                 <XCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
                 <span>Reject &amp; retry</span>
                 <kbd className="hidden rounded bg-[rgba(5,11,15,0.35)] px-1 py-0.5 font-mono text-[10px] lg:inline-block">
-                  R
+                  Alt+X
                 </kbd>
               </button>
             </div>
@@ -542,7 +539,6 @@ export function HitlWorkbench() {
   const [rollbackFlashId, setRollbackFlashId] = useState<string | null>(null);
   const [clockMs, setClockMs] = useState(() => Date.now());
 
-  // 1s wait-timer ticker paused when tab is hidden
   useEffect(() => {
     const id = setInterval(() => {
       if (document.visibilityState === "visible") {
@@ -594,7 +590,6 @@ export function HitlWorkbench() {
         setIsSubmitting(true);
         const snapshot = target;
 
-        // 0ms optimistic state flip
         setCheckpoints((prev) =>
           prev.map((c) =>
             c.id === target.id
@@ -624,7 +619,6 @@ export function HitlWorkbench() {
         setIsSubmitting(false);
 
         if (!res.ok) {
-          // Honest rollback to PENDING_APPROVAL + coral border flash + Retry toast
           setCheckpoints((prev) =>
             prev.map((c) => (c.id === snapshot.id ? snapshot : c))
           );
@@ -668,11 +662,37 @@ export function HitlWorkbench() {
     [canDecide, isSubmitting, queryClient, setCheckpoints]
   );
 
-  // Keyboard ergonomics: J/K queue selection, A approve, E edit, R reject (WCAG 2.1.4 typing safe)
+  // Modifier-chord decision shortcuts (WCAG 2.1.4 safe, macOS Option-safe via event.code):
+  // J/K navigation (when not typing), Alt+A Approve, Alt+E Edit payload, Alt+X Reject & retry
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.metaKey || event.ctrlKey || event.altKey) return;
-      if (isTypingElement(event.target)) return;
+      if (event.metaKey || event.ctrlKey) return;
+
+      if (
+        event.altKey &&
+        activeCheckpoint &&
+        activeCheckpoint.state === "PENDING_APPROVAL" &&
+        canDecide
+      ) {
+        if (event.code === "KeyA") {
+          event.preventDefault();
+          void handleCommitDecision(activeCheckpoint, "approve");
+          return;
+        }
+        if (event.code === "KeyE") {
+          event.preventDefault();
+          setEditDraft(JSON.stringify(activeCheckpoint.proposedPayload, null, 2));
+          setActionMode((m) => (m === "edit" ? "idle" : "edit"));
+          return;
+        }
+        if (event.code === "KeyX") {
+          event.preventDefault();
+          setActionMode((m) => (m === "reject" ? "idle" : "reject"));
+          return;
+        }
+      }
+
+      if (event.altKey || isTypingElement(event.target)) return;
 
       const key = event.key.toLowerCase();
       if (key === "j" && visibleList.length > 0) {
@@ -691,22 +711,6 @@ export function HitlWorkbench() {
           setSelectedId(prevItem.id);
           setActionMode("idle");
         }
-      } else if (
-        activeCheckpoint &&
-        activeCheckpoint.state === "PENDING_APPROVAL" &&
-        canDecide
-      ) {
-        if (key === "a") {
-          event.preventDefault();
-          void handleCommitDecision(activeCheckpoint, "approve");
-        } else if (key === "e") {
-          event.preventDefault();
-          setEditDraft(JSON.stringify(activeCheckpoint.proposedPayload, null, 2));
-          setActionMode((m) => (m === "edit" ? "idle" : "edit"));
-        } else if (key === "r") {
-          event.preventDefault();
-          setActionMode((m) => (m === "reject" ? "idle" : "reject"));
-        }
       }
     };
 
@@ -724,7 +728,6 @@ export function HitlWorkbench() {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
-      {/* Header Bar */}
       <div className="flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-[var(--border-whisper)] bg-[var(--bg-canvas)] px-3 py-3 md:px-4">
         <div>
           <div className="flex items-center gap-2.5">
@@ -746,7 +749,7 @@ export function HitlWorkbench() {
           <p className="mt-0.5 text-[12px] text-[var(--ink-secondary)]">
             Stateless Postgres checkpoints paused across serverless requests.{" "}
             <span className="hidden font-mono text-[var(--ink-muted)] lg:inline">
-              J/K select · A approve · E edit JSON · R reject &amp; retry
+              J/K select · Alt+A approve · Alt+E edit JSON · Alt+X reject
             </span>
           </p>
         </div>
@@ -782,9 +785,7 @@ export function HitlWorkbench() {
         </div>
       </div>
 
-      {/* Split-Pane Queue + Decision Workbench */}
       <div className="flex min-h-0 flex-1 overflow-hidden">
-        {/* Left Queue Pane */}
         <section
           aria-label="Approval inbox"
           className="flex w-full flex-col border-r border-[var(--border-whisper)] bg-[var(--bg-canvas)] lg:w-[380px] lg:shrink-0"
@@ -825,7 +826,7 @@ export function HitlWorkbench() {
                     : "No historical decisions yet"}
                 </p>
                 <p className="mt-1 text-[12px] text-[var(--ink-secondary)]">
-                  Trigger Refund $1,420 or press Alt+R to pause a live agent here.
+                  Trigger Refund $1,420 or press Alt+N to pause a live agent here.
                 </p>
               </div>
             ) : (
@@ -888,7 +889,6 @@ export function HitlWorkbench() {
           </div>
         </section>
 
-        {/* Desktop Right Workbench Pane */}
         <section aria-label="Checkpoint decision workbench" className="hidden min-w-0 flex-1 lg:block">
           {activeCheckpoint ? (
             <HitlDecisionPane
@@ -916,7 +916,6 @@ export function HitlWorkbench() {
         </section>
       </div>
 
-      {/* Phone & Tablet Sheet for Decision Workbench */}
       {!isDesktop ? (
         <Dialog.Root open={mobileSheetOpen && Boolean(activeCheckpoint)} onOpenChange={setMobileSheetOpen}>
           <Dialog.Portal>

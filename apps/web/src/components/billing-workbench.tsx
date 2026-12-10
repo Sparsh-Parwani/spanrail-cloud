@@ -12,7 +12,10 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { toast } from "sonner";
-import { replayIdempotencyWebhookTestAction } from "@/app/actions";
+import {
+  createOrgCheckoutAction,
+  replayIdempotencyWebhookTestAction,
+} from "@/app/actions";
 import { useWorkspaceLive } from "@/components/workspace-live-context";
 import { authClient } from "@/lib/auth-client";
 import { formatInt, formatTimestamp } from "@/lib/format";
@@ -52,8 +55,7 @@ export function BillingWorkbench({ snapshot }: { snapshot: BillingSnapshotProp }
     shell.workspace.kind === "org" &&
     (shell.workspace.role === "owner" || shell.workspace.role === "admin");
 
-  const canReplay =
-    shell.workspace.kind === "sandbox" || isOrgAdmin;
+  const canReplay = shell.workspace.kind === "sandbox" || isOrgAdmin;
 
   const [isReplaying, setIsReplaying] = useState(false);
   const [checkoutSlug, setCheckoutSlug] = useState<string | null>(null);
@@ -75,13 +77,12 @@ export function BillingWorkbench({ snapshot }: { snapshot: BillingSnapshotProp }
     if (!isOrgAdmin || shell.workspace.kind !== "org") return;
     setCheckoutSlug(slug);
     try {
-      const res = await authClient.checkout({
-        slug,
-        reference_id: shell.workspace.orgId,
-      });
-      if (res.error) {
-        toast.error(res.error.message || "Polar sandbox checkout could not start.");
+      const res = await createOrgCheckoutAction({ slug });
+      if (!res.ok) {
+        toast.error(res.error || "Polar sandbox checkout could not start.");
+        return;
       }
+      window.location.assign(res.data.checkoutUrl);
     } catch {
       toast.error("Unable to reach Polar sandbox checkout endpoint.");
     } finally {
@@ -201,7 +202,7 @@ export function BillingWorkbench({ snapshot }: { snapshot: BillingSnapshotProp }
                 </span>
               </div>
               <p className="text-[13px] text-[var(--ink-secondary)]">
-                Organization API keys (`sr_live_*`), RBAC roles, Polar.sh sandbox checkout, and metered usage ingestion.
+                Organization API keys (`sr_live_*`), RBAC roles, server-verified Polar.sh checkout, and metered usage ingestion.
               </p>
             </div>
             <div className="mt-4">
@@ -239,7 +240,7 @@ export function BillingWorkbench({ snapshot }: { snapshot: BillingSnapshotProp }
                 </span>
               </div>
               <p className="text-[13px] text-[var(--ink-secondary)]">
-                High-throughput multi-agent fleets with strict Postgres idempotency guarantees and dedicated quota ceilings.
+                High-throughput multi-agent fleets with strict Postgres idempotency guarantees and automatic monthly quota rollover.
               </p>
             </div>
             <div className="mt-4">

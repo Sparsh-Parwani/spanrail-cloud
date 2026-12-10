@@ -1,7 +1,16 @@
+import {
+  createInlineLoopTracker,
+  redactPiiDeep,
+  SpanrailSpendCapError,
+} from "./guardrails";
 import type {
+  AISDKLifecycleHooks,
   AISDKStepLike,
+  ApprovalCheckpointStatus,
   EndTraceOptions,
   FlushResult,
+  InlineGuardrailOptions,
+  RequestApprovalInput,
   SpanInput,
   SpanrailClient,
   SpanrailConfig,
@@ -74,6 +83,19 @@ function isRetryableStatus(status: number): boolean {
   return status === 429 || (status >= 500 && status <= 599);
 }
 
+function parseRetryAfterMs(headerVal: string | null): number | null {
+  if (!headerVal) return null;
+  const seconds = Number(headerVal.trim());
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.min(30_000, Math.round(seconds * 1000));
+  }
+  const dateMs = Date.parse(headerVal);
+  if (Number.isFinite(dateMs)) {
+    return Math.min(30_000, Math.max(0, dateMs - Date.now()));
+  }
+  return null;
+}
+
 function tryUnrefTimer(handle: unknown): void {
   if (
     typeof handle === "object" &&
@@ -85,12 +107,32 @@ function tryUnrefTimer(handle: unknown): void {
   }
 }
 
+function defaultEstimateMicrocents(model: string, tokensIn: number, tokensOut: number): number {
+  const lower = model.toLowerCase();
+  if (lower.includes("gemini-3.8-flash")) {
+    return Math.round((tokensIn * 750 + tokensOut * 3750) / 1000);
+  }
+  if (lower.includes("claude")) {
+    return Math.round((tokensIn * 3000 + tokensOut * 15000) / 1000);
+  }
+  if (lower.includes("gpt-4.1-mini")) {
+    return Math.round((tokensIn * 400 + tokensOut * 1600) / 1000);
+  }
+  return Math.round((tokensIn * 750 + tokensOut * 3000) / 1000);
+}
+
 export function createSpanrail(config: SpanrailConfig): SpanrailClient {
   const apiKey = config.apiKey?.trim() ?? "";
+  if (!config.baseUrl && typeof console !== "undefined") {
+    console.warn(
+      "[@spanrail/sdk] baseUrl not specified; defaulting to http://localhost:3000. Pass baseUrl in production."
+    );
+  }
   const baseUrl = (config.baseUrl ?? "http://localhost:3000").replace(/\/+$/, "");
   const service = config.service.trim() || "default-agent";
   const environment = config.environment ?? "production";
   const batchSize = Math.max(1, Math.min(50, config.batchSize ?? 20));
+  const maxQueueSize = Math.max(batchSize, config.maxQueueSize ?? 1000);
   const flushIntervalMs = Math.max(0, config.flushIntervalMs ?? 5000);
   const maxRetries = Math.max(0, Math.min(5, config.maxRetries ?? 3));
   const retryBaseDelayMs = Math.max(10, config.retryBaseDelayMs ?? 200);
@@ -98,32 +140,28 @@ export function createSpanrail(config: SpanrailConfig): SpanrailClient {
   const fetchImpl = config.fetch ?? globalThis.fetch;
 
   const queue: WireTracePayload[] = [];
+  let droppedTotal = 0;
   let timer: ReturnType<typeof setInterval> | null = null;
   let closed = false;
+  let activeFlushPromise: Promise<FlushResult> | null = null;
 
-  if (flushIntervalMs > 0 && typeof setInterval === "function") {
-    timer = setInterval(() => {
-      if (queue.length > 0) {
-        void flush();
-      }
-    }, flushIntervalMs);
-    tryUnrefTimer(timer);
+  function buildAuthHeaders(extra?: Record<string, string>): Record<string, string> {
+    return {
+      "Content-Type": "application/json",
+      ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
+      ...(config.headers ?? {}),
+      ...(extra ?? {}),
+    };
   }
 
   async function sendBatch(batch: WireTracePayload[]): Promise<FlushResult> {
     if (batch.length === 0) {
-      return { sent: 0, failed: 0, attempts: 0, idempotencyKey: null };
+      return { sent: 0, failed: 0, dropped: droppedTotal, attempts: 0, idempotencyKey: null };
     }
 
     const idempotencyKey = `sr_batch_${generateUuid()}`;
     const body = JSON.stringify({ traces: batch });
-
-    const headers: Record<string, string> = {
-      "Content-Type": "application/json",
-      "Idempotency-Key": idempotencyKey,
-      ...(apiKey ? { Authorization: `Bearer ${apiKey}` } : {}),
-      ...(config.headers ?? {}),
-    };
+    const headers = buildAuthHeaders({ "Idempotency-Key": idempotencyKey });
 
     let attempts = 0;
     let lastStatus: number | undefined;
@@ -131,6 +169,8 @@ export function createSpanrail(config: SpanrailConfig): SpanrailClient {
 
     for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
       attempts = attempt + 1;
+      let retryAfterMs: number | null = null;
+
       try {
         const signal =
           typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
@@ -149,10 +189,15 @@ export function createSpanrail(config: SpanrailConfig): SpanrailClient {
           return {
             sent: batch.length,
             failed: 0,
+            dropped: droppedTotal,
             attempts,
             idempotencyKey,
             status: response.status,
           };
+        }
+
+        if (response.status === 429) {
+          retryAfterMs = parseRetryAfterMs(response.headers.get("retry-after"));
         }
 
         const errText = await response.text().catch(() => "");
@@ -162,6 +207,7 @@ export function createSpanrail(config: SpanrailConfig): SpanrailClient {
           return {
             sent: 0,
             failed: batch.length,
+            dropped: droppedTotal,
             attempts,
             idempotencyKey,
             status: response.status,
@@ -174,6 +220,7 @@ export function createSpanrail(config: SpanrailConfig): SpanrailClient {
           return {
             sent: 0,
             failed: batch.length,
+            dropped: droppedTotal,
             attempts,
             idempotencyKey,
             status: lastStatus,
@@ -184,12 +231,13 @@ export function createSpanrail(config: SpanrailConfig): SpanrailClient {
 
       const backoff = retryBaseDelayMs * Math.pow(2, attempt);
       const jitter = Math.floor(Math.random() * Math.max(10, Math.round(backoff * 0.25)));
-      await sleep(backoff + jitter);
+      await sleep(retryAfterMs !== null ? retryAfterMs : backoff + jitter);
     }
 
     return {
       sent: 0,
       failed: batch.length,
+      dropped: droppedTotal,
       attempts,
       idempotencyKey,
       status: lastStatus,
@@ -197,14 +245,15 @@ export function createSpanrail(config: SpanrailConfig): SpanrailClient {
     };
   }
 
-  async function flush(): Promise<FlushResult> {
+  async function drainQueue(): Promise<FlushResult> {
     if (queue.length === 0) {
-      return { sent: 0, failed: 0, attempts: 0, idempotencyKey: null };
+      return { sent: 0, failed: 0, dropped: droppedTotal, attempts: 0, idempotencyKey: null };
     }
 
     const totalResult: FlushResult = {
       sent: 0,
       failed: 0,
+      dropped: droppedTotal,
       attempts: 0,
       idempotencyKey: null,
     };
@@ -236,20 +285,51 @@ export function createSpanrail(config: SpanrailConfig): SpanrailClient {
       }
     }
 
+    totalResult.dropped = droppedTotal;
     return totalResult;
+  }
+
+  // Serialized flush mutex prevents concurrent races between interval timer & explicit flush()
+  async function flush(): Promise<FlushResult> {
+    if (activeFlushPromise) {
+      return activeFlushPromise;
+    }
+    const promise = drainQueue().finally(() => {
+      activeFlushPromise = null;
+    });
+    activeFlushPromise = promise;
+    return promise;
+  }
+
+  function flushWaitUntil(waitUntil: (promise: Promise<unknown>) => void): void {
+    waitUntil(flush());
+  }
+
+  if (flushIntervalMs > 0 && typeof setInterval === "function") {
+    timer = setInterval(() => {
+      if (queue.length > 0 && !activeFlushPromise) {
+        void flush();
+      }
+    }, flushIntervalMs);
+    tryUnrefTimer(timer);
   }
 
   function enqueue(trace: WireTracePayload): void {
     if (closed) return;
+    if (queue.length >= maxQueueSize) {
+      queue.shift();
+      droppedTotal += 1;
+    }
     queue.push(trace);
-    if (queue.length >= batchSize) {
+    if (queue.length >= batchSize && !activeFlushPromise) {
       void flush();
     }
   }
 
   function startTrace(options: StartTraceOptions): TraceHandle {
     const startClockMs = Date.now();
-    const externalTraceId = options.externalTraceId ?? `tr_sdk_${generateUuid().replace(/-/g, "").slice(0, 16)}`;
+    const externalTraceId =
+      options.externalTraceId ?? `tr_sdk_${generateUuid().replace(/-/g, "").slice(0, 16)}`;
     const rootSpanId = generateUuid();
     const traceSpans: WireSpanPayload[] = [];
     let ended = false;
@@ -270,6 +350,13 @@ export function createSpanrail(config: SpanrailConfig): SpanrailClient {
             ? Math.max(0, Math.round(input.startOffsetMs))
             : Math.max(0, Date.now() - startClockMs);
 
+        const otelOperation =
+          input.kind === "tool"
+            ? "execute_tool"
+            : input.kind === "llm"
+              ? "chat"
+              : input.kind;
+
         traceSpans.push({
           id: spanId,
           parentSpanId: input.parentSpanId === undefined ? rootSpanId : input.parentSpanId,
@@ -281,7 +368,13 @@ export function createSpanrail(config: SpanrailConfig): SpanrailClient {
           tokensIn: Math.max(0, Math.round(input.tokensIn ?? 0)),
           tokensOut: Math.max(0, Math.round(input.tokensOut ?? 0)),
           costMicrocents: Math.max(0, Math.round(input.costMicrocents ?? 0)),
-          attributes: capAttributes(input.attributes),
+          attributes: capAttributes({
+            "gen_ai.operation.name": otelOperation,
+            ...(input.kind === "tool" ? { "gen_ai.tool.name": input.name.replace(/^tool\./, "") } : {}),
+            ...(input.tokensIn ? { "gen_ai.usage.input_tokens": input.tokensIn } : {}),
+            ...(input.tokensOut ? { "gen_ai.usage.output_tokens": input.tokensOut } : {}),
+            ...(input.attributes ?? {}),
+          }),
         });
         return spanId;
       },
@@ -296,15 +389,11 @@ export function createSpanrail(config: SpanrailConfig): SpanrailClient {
           Math.round(endOptions?.latencyMs ?? Date.now() - startClockMs)
         );
         const aggregatedTokensIn =
-          endOptions?.tokensIn ??
-          traceSpans.reduce((sum, s) => sum + s.tokensIn, 0);
+          endOptions?.tokensIn ?? traceSpans.reduce((sum, s) => sum + s.tokensIn, 0);
         const aggregatedTokensOut =
-          endOptions?.tokensOut ??
-          traceSpans.reduce((sum, s) => sum + s.tokensOut, 0);
+          endOptions?.tokensOut ?? traceSpans.reduce((sum, s) => sum + s.tokensOut, 0);
         const aggregatedCost =
-          endOptions?.costMicrocents ??
-          traceSpans.reduce((sum, s) => sum + s.costMicrocents, 0);
-
+          endOptions?.costMicrocents ?? traceSpans.reduce((sum, s) => sum + s.costMicrocents, 0);
         const finalStatus = endOptions?.status ?? "ok";
 
         const rootSpan: WireSpanPayload = {
@@ -319,10 +408,12 @@ export function createSpanrail(config: SpanrailConfig): SpanrailClient {
           tokensOut: aggregatedTokensOut,
           costMicrocents: aggregatedCost,
           attributes: capAttributes({
+            "gen_ai.operation.name": "invoke_agent",
+            "gen_ai.agent.name": service,
+            "gen_ai.provider.name": options.provider,
+            "gen_ai.request.model": options.model,
             service,
             prompt_version: options.promptVersion ?? "v15",
-            model: options.model,
-            provider: options.provider,
           }),
         };
 
@@ -339,7 +430,10 @@ export function createSpanrail(config: SpanrailConfig): SpanrailClient {
           tokensIn: aggregatedTokensIn,
           tokensOut: aggregatedTokensOut,
           costMicrocents: aggregatedCost,
-          confidenceBps: Math.max(0, Math.min(10_000, Math.round(endOptions?.confidenceBps ?? options.confidenceBps ?? 9500))),
+          confidenceBps: Math.max(
+            0,
+            Math.min(10_000, Math.round(endOptions?.confidenceBps ?? options.confidenceBps ?? 9500))
+          ),
           tags: Array.from(new Set([...(options.tags ?? []), ...(endOptions?.tags ?? [])])),
           startedAt: startedAtIso,
           spans: [rootSpan, ...traceSpans],
@@ -353,77 +447,348 @@ export function createSpanrail(config: SpanrailConfig): SpanrailClient {
     return handle;
   }
 
+  function guardTool<TArgs extends Record<string, unknown>, TResult>(
+    toolName: string,
+    execute: (args: TArgs) => Promise<TResult> | TResult,
+    options?: InlineGuardrailOptions
+  ): (args: TArgs) => Promise<TResult> {
+    const tracker = createInlineLoopTracker({
+      maxIdenticalToolCalls: options?.maxIdenticalToolCalls,
+      maxSameToolCalls: options?.maxSameToolCalls,
+      detectPingPong: options?.detectPingPong,
+    });
+
+    return async (rawArgs: TArgs): Promise<TResult> => {
+      // 1. In-process pre-execution PII redaction
+      const sanitizedArgs =
+        options?.redactPii !== false
+          ? redactPiiDeep(rawArgs)
+          : { sanitized: rawArgs, redactions: 0 };
+
+      // 2. In-process loop abort BEFORE executing the tool
+      try {
+        tracker.checkAndRecord(toolName, sanitizedArgs.sanitized);
+      } catch (err) {
+        options?.trace?.span({
+          name: `guardrail.loop_aborted:${toolName}`,
+          kind: "guardrail",
+          status: "blocked",
+          durationMs: 1,
+          attributes: {
+            tool: toolName,
+            reason: err instanceof Error ? err.message : "loop_aborted",
+          },
+        });
+        throw err;
+      }
+
+      const t0 = Date.now();
+      try {
+        const output = await execute(sanitizedArgs.sanitized);
+        const durationMs = Math.max(1, Date.now() - t0);
+        options?.trace?.span({
+          name: `tool.${toolName}`,
+          kind: "tool",
+          status: "ok",
+          durationMs,
+          attributes: {
+            "gen_ai.tool.name": toolName,
+            inline_pii_redactions: sanitizedArgs.redactions,
+            args: sanitizedArgs.sanitized,
+          },
+        });
+        return output;
+      } catch (error) {
+        const durationMs = Math.max(1, Date.now() - t0);
+        options?.trace?.span({
+          name: `tool.${toolName}`,
+          kind: "tool",
+          status: "error",
+          durationMs,
+          attributes: {
+            "gen_ai.tool.name": toolName,
+            error_name: error instanceof Error ? error.name : "ToolError",
+          },
+        });
+        throw error;
+      }
+    };
+  }
+
+  function createGuardrailMiddleware(options?: InlineGuardrailOptions) {
+    let totalSpendMicrocents = 0;
+
+    return {
+      async transformParams<TParams extends Record<string, unknown>>({
+        params,
+      }: {
+        params: TParams;
+      }): Promise<TParams> {
+        if (
+          typeof options?.maxSpendMicrocents === "number" &&
+          totalSpendMicrocents >= options.maxSpendMicrocents
+        ) {
+          throw new SpanrailSpendCapError(totalSpendMicrocents, options.maxSpendMicrocents);
+        }
+
+        if (options?.redactPii === false) {
+          return params;
+        }
+        const redacted = redactPiiDeep(params);
+        if (redacted.redactions > 0) {
+          options?.trace?.span({
+            name: "guardrail.inline_pii_pre_llm",
+            kind: "guardrail",
+            status: "ok",
+            durationMs: 1,
+            attributes: {
+              stage: "pre_llm_middleware",
+              redactions: redacted.redactions,
+            },
+          });
+        }
+        return redacted.sanitized;
+      },
+      recordSpend(costMicrocents: number): void {
+        totalSpendMicrocents += Math.max(0, Math.round(costMicrocents));
+        if (
+          typeof options?.maxSpendMicrocents === "number" &&
+          totalSpendMicrocents > options.maxSpendMicrocents
+        ) {
+          throw new SpanrailSpendCapError(totalSpendMicrocents, options.maxSpendMicrocents);
+        }
+      },
+      getTotalSpendMicrocents: () => totalSpendMicrocents,
+    };
+  }
+
+  async function requestApproval(input: RequestApprovalInput) {
+    const response = await fetchImpl(`${baseUrl}/api/v1/hitl/checkpoints`, {
+      method: "POST",
+      headers: buildAuthHeaders(),
+      body: JSON.stringify({
+        ...input,
+        agentName: input.agentName ?? service,
+      }),
+    });
+    if (!response.ok) {
+      const txt = await response.text().catch(() => "");
+      throw new Error(`Spanrail requestApproval failed (HTTP ${response.status}): ${txt.slice(0, 200)}`);
+    }
+    return (await response.json()) as {
+      checkpointId: string;
+      traceId: string;
+      state: string;
+      pollUrl: string;
+    };
+  }
+
+  async function getApproval(checkpointId: string): Promise<ApprovalCheckpointStatus> {
+    const response = await fetchImpl(
+      `${baseUrl}/api/v1/hitl/checkpoints/${encodeURIComponent(checkpointId)}`,
+      {
+        method: "GET",
+        headers: buildAuthHeaders(),
+      }
+    );
+    if (!response.ok) {
+      throw new Error(`Spanrail getApproval failed (HTTP ${response.status})`);
+    }
+    return (await response.json()) as ApprovalCheckpointStatus;
+  }
+
+  async function awaitApproval(
+    checkpointId: string,
+    options?: { pollIntervalMs?: number; timeoutMs?: number; signal?: AbortSignal }
+  ): Promise<ApprovalCheckpointStatus> {
+    const pollIntervalMs = Math.max(250, options?.pollIntervalMs ?? 1500);
+    const timeoutMs = Math.max(1000, options?.timeoutMs ?? 5 * 60_000);
+    const deadline = Date.now() + timeoutMs;
+
+    while (Date.now() < deadline) {
+      if (options?.signal?.aborted) {
+        throw new Error("awaitApproval aborted by caller signal.");
+      }
+      const status = await getApproval(checkpointId);
+      if (status.state !== "PENDING_APPROVAL") {
+        return status;
+      }
+      await sleep(pollIntervalMs);
+    }
+
+    throw new Error(`Timed out waiting for approval on checkpoint ${checkpointId}.`);
+  }
+
   async function shutdown(): Promise<FlushResult> {
+    // Close BEFORE draining so no new items enqueue during shutdown
+    closed = true;
     if (timer) {
       clearInterval(timer);
       timer = null;
     }
-    const res = await flush();
-    closed = true;
-    return res;
+    return flush();
   }
 
   return {
     startTrace,
     enqueue,
     flush,
+    flushWaitUntil,
     shutdown,
     pendingCount: () => queue.length,
+    droppedCount: () => droppedTotal,
+    guardTool,
+    createGuardrailMiddleware,
+    requestApproval,
+    getApproval,
+    awaitApproval,
   };
 }
 
+/**
+ * Full Vercel AI SDK 7+ lifecycle telemetry hook set with real measured durations
+ * and cacheReadTokens / reasoningTokens support.
+ */
+export function createAISDKLifecycleObserver(
+  trace: TraceHandle,
+  options?: { model?: string; costEstimator?: (tokensIn: number, tokensOut: number) => number }
+): AISDKLifecycleHooks {
+  const modelStarts = new Map<string, number>();
+  const toolStarts = new Map<string, { startedAt: number; name: string; input?: unknown }>();
+  let stepCursor = 0;
+
+  return {
+    onLanguageModelCallStart(info) {
+      const id = info?.callId ?? `lm_${stepCursor}`;
+      modelStarts.set(id, Date.now());
+    },
+    onLanguageModelCallEnd(info) {
+      const id = info.callId ?? `lm_${stepCursor}`;
+      const startedAt = modelStarts.get(id);
+      modelStarts.delete(id);
+      const durationMs = startedAt ? Math.max(1, Date.now() - startedAt) : 1;
+
+      const tokensIn = Math.max(0, Math.round(info.usage?.inputTokens ?? 0));
+      const tokensOut = Math.max(0, Math.round(info.usage?.outputTokens ?? 0));
+      const modelName = info.model ?? options?.model ?? "unknown";
+      const costMicrocents = options?.costEstimator
+        ? options.costEstimator(tokensIn, tokensOut)
+        : defaultEstimateMicrocents(modelName, tokensIn, tokensOut);
+
+      trace.span({
+        name: `llm.call (${modelName})`,
+        kind: "llm",
+        status: info.finishReason === "error" ? "error" : "ok",
+        durationMs,
+        tokensIn,
+        tokensOut,
+        costMicrocents,
+        attributes: {
+          "gen_ai.request.model": modelName,
+          "gen_ai.response.finish_reasons": [info.finishReason ?? "stop"],
+          ...(info.usage?.cacheReadTokens !== undefined
+            ? { "gen_ai.usage.cache_read.input_tokens": info.usage.cacheReadTokens }
+            : {}),
+          ...(info.usage?.reasoningTokens !== undefined
+            ? { "gen_ai.usage.reasoning_tokens": info.usage.reasoningTokens }
+            : {}),
+        },
+      });
+    },
+    onToolExecutionStart(info) {
+      toolStarts.set(info.toolCallId, {
+        startedAt: Date.now(),
+        name: info.toolName,
+        input: info.input,
+      });
+    },
+    onToolExecutionEnd(info) {
+      const rec = toolStarts.get(info.toolCallId);
+      toolStarts.delete(info.toolCallId);
+      const durationMs = rec ? Math.max(1, Date.now() - rec.startedAt) : 1;
+
+      trace.span({
+        name: `tool.${info.toolName}`,
+        kind: "tool",
+        status: info.error ? "error" : "ok",
+        durationMs,
+        attributes: {
+          "gen_ai.tool.name": info.toolName,
+          "gen_ai.tool.call.id": info.toolCallId,
+          ...(rec?.input !== undefined ? { input: rec.input } : {}),
+        },
+      });
+    },
+    onStepEnd(step) {
+      const stepIdx = step.stepNumber ?? stepCursor;
+      stepCursor += 1;
+      const tokensIn = Math.max(0, Math.round(step.usage?.inputTokens ?? 0));
+      const tokensOut = Math.max(0, Math.round(step.usage?.outputTokens ?? 0));
+      const modelName = options?.model ?? "unknown";
+      const stepMs = Math.max(
+        1,
+        Math.round(step.performance?.responseTimeMs ?? step.performance?.stepTimeMs ?? 1)
+      );
+      const costMicrocents = options?.costEstimator
+        ? options.costEstimator(tokensIn, tokensOut)
+        : defaultEstimateMicrocents(modelName, tokensIn, tokensOut);
+
+      const llmSpanId = trace.span({
+        name: `llm.step_${stepIdx}${options?.model ? ` (${options.model})` : ""}`,
+        kind: "llm",
+        status: step.finishReason === "error" ? "error" : "ok",
+        durationMs: stepMs,
+        tokensIn,
+        tokensOut,
+        costMicrocents,
+        attributes: {
+          step_number: stepIdx,
+          finish_reason: step.finishReason ?? "stop",
+          tool_call_count: step.toolCalls?.length ?? 0,
+          ...(step.usage?.cacheReadTokens !== undefined
+            ? { "gen_ai.usage.cache_read.input_tokens": step.usage.cacheReadTokens }
+            : {}),
+          ...(step.usage?.reasoningTokens !== undefined
+            ? { "gen_ai.usage.reasoning_tokens": step.usage.reasoningTokens }
+            : {}),
+        },
+      });
+
+      if (step.toolCalls && step.toolCalls.length > 0) {
+        for (const tc of step.toolCalls) {
+          const toolMs =
+            (tc.toolCallId ? step.performance?.toolExecutionMs?.[tc.toolCallId] : undefined) ?? 1;
+          trace.span({
+            parentSpanId: llmSpanId,
+            name: `tool.${tc.toolName}`,
+            kind: "tool",
+            status: "ok",
+            durationMs: Math.max(1, Math.round(toolMs)),
+            attributes: {
+              "gen_ai.tool.name": tc.toolName,
+              tool_call_id: tc.toolCallId ?? null,
+              input: tc.input ?? tc.args ?? {},
+            },
+          });
+        }
+      }
+    },
+    onEnd(info) {
+      trace.end({
+        status: info?.status ?? "ok",
+        guardrailHit: info?.guardrailHit ?? null,
+      });
+    },
+  };
+}
+
+/**
+ * Backward-compatible single onStepEnd callback helper wrapping createAISDKLifecycleObserver.
+ */
 export function createAISDKObserver(
   trace: TraceHandle,
   options?: { model?: string; costEstimator?: (tokensIn: number, tokensOut: number) => number }
 ) {
-  let stepCursor = 0;
-
-  return (step: AISDKStepLike): void => {
-    const stepIdx = step.stepNumber ?? stepCursor;
-    stepCursor += 1;
-
-    const tokensIn = Math.max(0, Math.round(step.usage?.inputTokens ?? 0));
-    const tokensOut = Math.max(0, Math.round(step.usage?.outputTokens ?? 0));
-    const stepMs = Math.max(
-      1,
-      Math.round(step.performance?.responseTimeMs ?? step.performance?.stepTimeMs ?? 180)
-    );
-    const costMicrocents = options?.costEstimator
-      ? options.costEstimator(tokensIn, tokensOut)
-      : Math.round((tokensIn * 200 + tokensOut * 800) / 1000);
-
-    const llmSpanId = trace.span({
-      name: `llm.step_${stepIdx}${options?.model ? ` (${options.model})` : ""}`,
-      kind: "llm",
-      status: step.finishReason === "error" ? "error" : "ok",
-      durationMs: stepMs,
-      tokensIn,
-      tokensOut,
-      costMicrocents,
-      attributes: {
-        step_number: stepIdx,
-        finish_reason: step.finishReason ?? "stop",
-        tool_call_count: step.toolCalls?.length ?? 0,
-      },
-    });
-
-    if (step.toolCalls && step.toolCalls.length > 0) {
-      for (const tc of step.toolCalls) {
-        const toolMs =
-          (tc.toolCallId ? step.performance?.toolExecutionMs?.[tc.toolCallId] : undefined) ?? 42;
-        trace.span({
-          parentSpanId: llmSpanId,
-          name: `tool.${tc.toolName}`,
-          kind: "tool",
-          status: "ok",
-          durationMs: Math.max(1, Math.round(toolMs)),
-          attributes: {
-            tool_name: tc.toolName,
-            tool_call_id: tc.toolCallId ?? null,
-            input: tc.input ?? tc.args ?? {},
-          },
-        });
-      }
-    }
-  };
+  const hooks = createAISDKLifecycleObserver(trace, options);
+  return hooks.onStepEnd;
 }

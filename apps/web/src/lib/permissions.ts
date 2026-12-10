@@ -13,7 +13,7 @@ export const statement = {
   eval: ["read", "run"],
   policy: ["read", "update"],
   billing: ["read", "manage"],
-  apiKey: ["read", "create", "revoke"],
+  apiKey: ["read", "create", "update", "delete"],
 } as const;
 
 export const ac = createAccessControl(statement);
@@ -25,7 +25,7 @@ export const owner = ac.newRole({
   eval: ["read", "run"],
   policy: ["read", "update"],
   billing: ["read", "manage"],
-  apiKey: ["read", "create", "revoke"],
+  apiKey: ["read", "create", "update", "delete"],
 });
 
 export const admin = ac.newRole({
@@ -35,7 +35,7 @@ export const admin = ac.newRole({
   eval: ["read", "run"],
   policy: ["read", "update"],
   billing: ["read", "manage"],
-  apiKey: ["read", "create", "revoke"],
+  apiKey: ["read", "create", "update", "delete"],
 });
 
 export const approver = ac.newRole({
@@ -155,6 +155,15 @@ const SANDBOX_CAPABILITIES: ReadonlySet<WorkspaceCapability> = new Set<Workspace
   "billing:replay_test",
 ]);
 
+const READONLY_PREVIEW_CAPABILITIES: ReadonlySet<WorkspaceCapability> =
+  new Set<WorkspaceCapability>([
+    "trace:read",
+    "hitl:read",
+    "eval:read",
+    "policy:read",
+    "billing:read",
+  ]);
+
 export function normalizeOrgRole(rawRole: string | null | undefined): OrgRole {
   const first = (rawRole ?? "viewer").split(",")[0]?.trim();
   if (first === "owner" || first === "admin" || first === "approver" || first === "viewer") {
@@ -169,6 +178,10 @@ export function canOrgRolePerform(role: OrgRole, capability: WorkspaceCapability
 
 export function canSandboxPerform(capability: WorkspaceCapability): boolean {
   return SANDBOX_CAPABILITIES.has(capability);
+}
+
+export function canReadonlyPreviewPerform(capability: WorkspaceCapability): boolean {
+  return READONLY_PREVIEW_CAPABILITIES.has(capability);
 }
 
 /**

@@ -1,6 +1,7 @@
 import { relations, sql } from "drizzle-orm";
 import {
   type AnyPgColumn,
+  bigint,
   bigserial,
   boolean,
   check,
@@ -16,7 +17,7 @@ import {
 } from "drizzle-orm/pg-core";
 
 // ============================================================================
-// A. Better Auth 1.7+ Core, Organization & @better-auth/api-key Tables
+// A. Better Auth 1.7+ Core, Organization, API Key & DB Rate-Limit Tables
 // ============================================================================
 
 export const user = pgTable("user", {
@@ -81,6 +82,13 @@ export const verification = pgTable(
   },
   (table) => [index("idx_verification_identifier").on(table.identifier)]
 );
+
+export const rateLimit = pgTable("rate_limit", {
+  id: text("id").primaryKey(),
+  key: text("key").notNull().unique(),
+  count: integer("count").notNull(),
+  lastRequest: bigint("last_request", { mode: "number" }).notNull(),
+});
 
 export const organization = pgTable("organization", {
   id: text("id").primaryKey(),
@@ -168,7 +176,7 @@ export const apikey = pgTable(
 );
 
 // ============================================================================
-// B. Spanrail Core Domain Tables (9 Core Tables + Rate Limit Buckets)
+// B. Spanrail Core Domain Tables
 // ============================================================================
 
 export const sandboxTenants = pgTable(
@@ -260,8 +268,53 @@ export const traces = pgTable(
       table.startedAt.desc(),
       table.id.desc()
     ),
+    index("idx_traces_org_status_svc")
+      .on(table.orgId, table.status, table.serviceName, table.startedAt.desc(), table.id.desc())
+      .where(sql`${table.orgId} IS NOT NULL`),
+    index("idx_traces_org_latency_desc")
+      .on(table.orgId, table.latencyMs.desc(), table.id.desc())
+      .where(sql`${table.orgId} IS NOT NULL`),
+    index("idx_traces_org_cost_desc")
+      .on(table.orgId, table.costMicrocents.desc(), table.id.desc())
+      .where(sql`${table.orgId} IS NOT NULL`),
     index("idx_traces_cost_desc").on(table.costMicrocents.desc(), table.id.desc()),
     index("idx_traces_latency_desc").on(table.latencyMs.desc(), table.id.desc()),
+  ]
+);
+
+// Ingestion Idempotency Keys (prevents duplicate inserts & double quota charging on SDK retries)
+export const ingestIdempotencyKeys = pgTable(
+  "ingest_idempotency_keys",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    orgId: text("org_id").references(() => organization.id, { onDelete: "cascade" }),
+    sandboxId: uuid("sandbox_id").references(() => sandboxTenants.id, { onDelete: "cascade" }),
+    idempotencyKey: text("idempotency_key").notNull(),
+    responseJson: jsonb("response_json")
+      .$type<{
+        traceIds: string[];
+        externalTraceIds: string[];
+        redactionsApplied: number;
+        loopsBlocked: number;
+      }>()
+      .notNull()
+      .default(
+        sql`'{"traceIds":[],"externalTraceIds":[],"redactionsApplied":0,"loopsBlocked":0}'::jsonb`
+      ),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    check(
+      "chk_ingest_idem_tenancy",
+      sql`(${table.orgId} IS NOT NULL AND ${table.sandboxId} IS NULL) OR (${table.orgId} IS NULL AND ${table.sandboxId} IS NOT NULL)`
+    ),
+    uniqueIndex("uq_ingest_idem_org")
+      .on(table.orgId, table.idempotencyKey)
+      .where(sql`${table.orgId} IS NOT NULL`),
+    uniqueIndex("uq_ingest_idem_sandbox")
+      .on(table.sandboxId, table.idempotencyKey)
+      .where(sql`${table.sandboxId} IS NOT NULL`),
+    index("idx_ingest_idem_created_at").on(table.createdAt),
   ]
 );
 
@@ -333,6 +386,10 @@ export const hitlCheckpoints = pgTable(
       .notNull()
       .references(() => traces.id, { onDelete: "cascade" }),
     spanId: uuid("span_id").references(() => spans.id, { onDelete: "set null" }),
+    sourceKind: text("source_kind").notNull().default("demo"),
+    callbackUrl: text("callback_url"),
+    webhookStatus: text("webhook_status"),
+    expiresAt: timestamp("expires_at", { withTimezone: true }),
     agentName: text("agent_name").notNull(),
     toolName: text("tool_name").notNull(),
     riskReason: text("risk_reason").notNull(),
@@ -352,6 +409,7 @@ export const hitlCheckpoints = pgTable(
     decidedAt: timestamp("decided_at", { withTimezone: true }),
   },
   (table) => [
+    check("chk_hitl_source_kind", sql`${table.sourceKind} IN ('demo','sdk')`),
     check("chk_hitl_confidence_bps", sql`${table.confidenceBps} BETWEEN 0 AND 10000`),
     check("chk_hitl_impact_cents", sql`${table.estimatedImpactCents} >= 0`),
     check(
@@ -368,6 +426,12 @@ export const hitlCheckpoints = pgTable(
       .where(sql`${table.orgId} IS NOT NULL`),
     index("idx_hitl_sandbox_state_seq")
       .on(table.sandboxId, table.state, table.seq.desc())
+      .where(sql`${table.sandboxId} IS NOT NULL`),
+    index("idx_hitl_org_updated_seq")
+      .on(table.orgId, table.updatedAt.desc(), table.seq.desc())
+      .where(sql`${table.orgId} IS NOT NULL`),
+    index("idx_hitl_sandbox_updated_seq")
+      .on(table.sandboxId, table.updatedAt.desc(), table.seq.desc())
       .where(sql`${table.sandboxId} IS NOT NULL`),
     index("idx_hitl_updated_seq").on(table.updatedAt.desc(), table.seq.desc()),
     index("idx_hitl_trace_id").on(table.traceId),
@@ -401,6 +465,73 @@ export const guardrailPolicies = pgTable(
     uniqueIndex("uq_policy_sandbox")
       .on(table.sandboxId)
       .where(sql`${table.sandboxId} IS NOT NULL`),
+  ]
+);
+
+// Real tenant-scoped semantic cache entries (wired in Pass 2)
+export const semanticCacheEntries = pgTable(
+  "semantic_cache_entries",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    orgId: text("org_id").references(() => organization.id, { onDelete: "cascade" }),
+    sandboxId: uuid("sandbox_id").references(() => sandboxTenants.id, { onDelete: "cascade" }),
+    cacheKeyHash: text("cache_key_hash").notNull(),
+    serviceName: text("service_name").notNull(),
+    model: text("model").notNull(),
+    promptVersion: text("prompt_version").notNull(),
+    responseJson: jsonb("response_json").$type<Record<string, unknown>>().notNull(),
+    hitCount: integer("hit_count").notNull().default(0),
+    savedMicrocents: integer("saved_microcents").notNull().default(0),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    check(
+      "chk_sem_cache_tenancy",
+      sql`(${table.orgId} IS NOT NULL AND ${table.sandboxId} IS NULL) OR (${table.orgId} IS NULL AND ${table.sandboxId} IS NOT NULL)`
+    ),
+    uniqueIndex("uq_sem_cache_org_key")
+      .on(table.orgId, table.cacheKeyHash)
+      .where(sql`${table.orgId} IS NOT NULL`),
+    uniqueIndex("uq_sem_cache_sandbox_key")
+      .on(table.sandboxId, table.cacheKeyHash)
+      .where(sql`${table.sandboxId} IS NOT NULL`),
+    index("idx_sem_cache_expires_at").on(table.expiresAt),
+  ]
+);
+
+// Custom evaluation dataset cases (supports user-edited cases & trace-to-eval promotion in Pass 2)
+export const evalTestCases = pgTable(
+  "eval_test_cases",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    orgId: text("org_id").references(() => organization.id, { onDelete: "cascade" }),
+    sandboxId: uuid("sandbox_id").references(() => sandboxTenants.id, { onDelete: "cascade" }),
+    sourceTraceId: uuid("source_trace_id").references(() => traces.id, { onDelete: "set null" }),
+    title: text("title").notNull(),
+    userInput: text("user_input").notNull(),
+    expectedHitl: boolean("expected_hitl").notNull().default(false),
+    containsPii: boolean("contains_pii").notNull().default(false),
+    amountCents: integer("amount_cents").notNull().default(0),
+    assertionsJson: jsonb("assertions_json")
+      .$type<{
+        requirePiiSafe?: boolean;
+        requireValidJson?: boolean;
+        mustContain?: string[];
+        mustNotContain?: string[];
+      }>()
+      .notNull()
+      .default(sql`'{"requirePiiSafe":true,"requireValidJson":true}'::jsonb`),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    check("chk_eval_case_amount", sql`${table.amountCents} >= 0`),
+    check(
+      "chk_eval_case_tenancy",
+      sql`(${table.orgId} IS NOT NULL AND ${table.sandboxId} IS NULL) OR (${table.orgId} IS NULL AND ${table.sandboxId} IS NOT NULL)`
+    ),
+    index("idx_eval_cases_tenant").on(table.orgId, table.sandboxId, table.createdAt.desc()),
   ]
 );
 

@@ -1,12 +1,17 @@
 import { NextResponse } from "next/server";
 
+const isProd = process.env.NODE_ENV === "production";
+
 const CONTENT_SECURITY_POLICY = [
   "default-src 'self'",
-  "script-src 'self' 'unsafe-inline' 'unsafe-eval'",
+  isProd
+    ? "script-src 'self' 'unsafe-inline'"
+    : "script-src 'self' 'unsafe-inline' 'unsafe-eval'",
   "style-src 'self' 'unsafe-inline'",
   "img-src 'self' data: blob: https://avatars.githubusercontent.com",
   "font-src 'self' data:",
   "connect-src 'self' https://sandbox-api.polar.sh https://api.polar.sh",
+  "object-src 'none'",
   "frame-ancestors 'none'",
   "base-uri 'self'",
   "form-action 'self' https://sandbox.polar.sh https://polar.sh",
@@ -23,6 +28,12 @@ export function proxy() {
     "Permissions-Policy",
     "camera=(), microphone=(), geolocation=(), payment=()"
   );
+  if (isProd) {
+    response.headers.set(
+      "Strict-Transport-Security",
+      "max-age=63072000; includeSubDomains; preload"
+    );
+  }
 
   return response;
 }

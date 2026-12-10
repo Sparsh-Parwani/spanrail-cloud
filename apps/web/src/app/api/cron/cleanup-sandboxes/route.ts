@@ -14,7 +14,7 @@ function verifyBearerSecret(authHeader: string | null, expectedSecret: string): 
   return crypto.timingSafeEqual(suppliedBuf, expectedBuf);
 }
 
-export async function POST(request: NextRequest) {
+async function handleCleanup(request: NextRequest) {
   const cronSecret = process.env.CRON_SECRET?.trim();
   if (!cronSecret) {
     return NextResponse.json(
@@ -33,4 +33,13 @@ export async function POST(request: NextRequest) {
     ...summary,
     timestamp: new Date().toISOString(),
   });
+}
+
+// Vercel Cron invokes scheduled jobs via GET; POST retained for manual admin triggers
+export async function GET(request: NextRequest) {
+  return handleCleanup(request);
+}
+
+export async function POST(request: NextRequest) {
+  return handleCleanup(request);
 }

@@ -185,13 +185,13 @@ export function CommandPalette() {
                   <span className="font-mono text-[11px] text-[var(--ink-secondary)]">/evals</span>
                 </Command.Item>
                 <Command.Item
-                  value="SDK quickstart @spanrail/sdk ingest"
+                  value="SDK quickstart @spanrail/sdk ingest OTLP"
                   onSelect={() => navigate("/sdk")}
                   className="flex min-h-[44px] cursor-pointer items-center justify-between rounded-md px-2.5 py-2 text-[13px] text-[var(--ink-primary)] data-[selected=true]:bg-[var(--bg-raised)] [@media(pointer:fine)]:min-h-9"
                 >
                   <span className="flex items-center gap-2.5">
                     <Code2 className="h-4 w-4 shrink-0 text-[var(--ink-secondary)]" />
-                    <span>SDK quickstart</span>
+                    <span>SDK &amp; OTLP quickstart</span>
                   </span>
                   <span className="font-mono text-[11px] text-[var(--ink-secondary)]">/sdk</span>
                 </Command.Item>
@@ -233,7 +233,7 @@ export function CommandPalette() {
                     <span>Run HITL agent: Refund $1,420</span>
                   </span>
                   <kbd className="rounded border border-[var(--border-whisper)] bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--ink-secondary)]">
-                    Alt+R
+                    Alt+N
                   </kbd>
                 </Command.Item>
                 <Command.Item

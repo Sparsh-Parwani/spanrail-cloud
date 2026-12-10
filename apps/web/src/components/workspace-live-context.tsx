@@ -1,6 +1,7 @@
 "use client";
 
 import { useQueryClient } from "@tanstack/react-query";
+import { usePathname } from "next/navigation";
 import {
   createContext,
   useCallback,
@@ -22,7 +23,7 @@ interface WorkspaceLiveContextValue {
   shell: WorkspaceShellData;
   checkpoints: HitlCheckpointDto[];
   pendingCount: number;
-  sseStatus: "connecting" | "live" | "reconnecting";
+  sseStatus: "connecting" | "live" | "reconnecting" | "paused";
   policy: GuardrailPolicyConfig;
   setCheckpoints: React.Dispatch<React.SetStateAction<HitlCheckpointDto[]>>;
   isRunningAgent: boolean;
@@ -59,12 +60,15 @@ export function WorkspaceLiveProvider({
   initialShell: WorkspaceShellData;
   children: React.ReactNode;
 }) {
+  const pathname = usePathname();
   const queryClient = useQueryClient();
   const [checkpoints, setCheckpoints] = useState<HitlCheckpointDto[]>(
     initialShell.initialCheckpoints
   );
   const [policy, setPolicy] = useState<GuardrailPolicyConfig>(initialShell.policy);
-  const [sseStatus, setSseStatus] = useState<"connecting" | "live" | "reconnecting">("connecting");
+  const [sseStatus, setSseStatus] = useState<"connecting" | "live" | "reconnecting" | "paused">(
+    "connecting"
+  );
   const [isRunningAgent, setIsRunningAgent] = useState(false);
   const [commandOpen, setCommandOpen] = useState(false);
 
@@ -73,51 +77,79 @@ export function WorkspaceLiveProvider({
     policyRef.current = policy;
   }, [policy]);
 
+  // Visibility-aware SSE: closes when tab is hidden and only opens live stream on / and /hitl
+  const shouldStream = pathname === "/" || pathname.startsWith("/hitl");
+
   useEffect(() => {
+    if (!shouldStream) {
+      return;
+    }
+
     let closed = false;
-    const es = new EventSource("/api/hitl/stream");
+    let es: EventSource | null = null;
 
-    es.onopen = () => {
-      if (!closed) setSseStatus("live");
+    const connect = () => {
+      if (closed || document.visibilityState === "hidden") return;
+      es?.close();
+      setSseStatus("connecting");
+      es = new EventSource("/api/hitl/stream");
+
+      es.onopen = () => {
+        if (!closed) setSseStatus("live");
+      };
+
+      es.addEventListener("snapshot", (event) => {
+        if (closed) return;
+        try {
+          const parsed = JSON.parse((event as MessageEvent).data) as {
+            checkpoints?: HitlCheckpointDto[];
+          };
+          if (Array.isArray(parsed.checkpoints)) {
+            setCheckpoints(parsed.checkpoints);
+            setSseStatus("live");
+          }
+        } catch {
+          // Ignore malformed frame
+        }
+      });
+
+      es.addEventListener("checkpoint_upsert", (event) => {
+        if (closed) return;
+        try {
+          const incoming = JSON.parse((event as MessageEvent).data) as HitlCheckpointDto;
+          if (incoming?.id) {
+            setCheckpoints((prev) => upsertCheckpointList(prev, incoming));
+            setSseStatus("live");
+          }
+        } catch {
+          // Ignore malformed frame
+        }
+      });
+
+      es.onerror = () => {
+        if (!closed) setSseStatus("reconnecting");
+      };
     };
 
-    es.addEventListener("snapshot", (event) => {
-      if (closed) return;
-      try {
-        const parsed = JSON.parse((event as MessageEvent).data) as {
-          checkpoints?: HitlCheckpointDto[];
-        };
-        if (Array.isArray(parsed.checkpoints)) {
-          setCheckpoints(parsed.checkpoints);
-          setSseStatus("live");
-        }
-      } catch {
-        // Ignore malformed frame
+    const handleVisibility = () => {
+      if (document.visibilityState === "hidden") {
+        es?.close();
+        es = null;
+        if (!closed) setSseStatus("paused");
+      } else {
+        connect();
       }
-    });
-
-    es.addEventListener("checkpoint_upsert", (event) => {
-      if (closed) return;
-      try {
-        const incoming = JSON.parse((event as MessageEvent).data) as HitlCheckpointDto;
-        if (incoming?.id) {
-          setCheckpoints((prev) => upsertCheckpointList(prev, incoming));
-          setSseStatus("live");
-        }
-      } catch {
-        // Ignore malformed frame
-      }
-    });
-
-    es.onerror = () => {
-      if (!closed) setSseStatus("reconnecting");
     };
+
+    connect();
+    document.addEventListener("visibilitychange", handleVisibility);
 
     return () => {
       closed = true;
-      es.close();
+      document.removeEventListener("visibilitychange", handleVisibility);
+      es?.close();
     };
-  }, []);
+  }, [shouldStream]);
 
   const runDemoAgent = useCallback(
     async (scenario: AgentScenario = "refund_1420") => {
@@ -135,6 +167,7 @@ export function WorkspaceLiveProvider({
           externalTraceId?: string;
           checkpointId?: string | null;
           pausedForApproval?: boolean;
+          cacheHit?: boolean;
           modeUsed?: string;
           fallbackReason?: string;
           error?: string;
@@ -150,11 +183,13 @@ export function WorkspaceLiveProvider({
         await queryClient.invalidateQueries({ queryKey: ["traces"] });
 
         const modeLabel =
-          data.modeUsed === "live_gemini"
-            ? "Live Gemini"
-            : data.modeUsed?.startsWith("byok_")
-              ? "BYOK LLM"
-              : "Deterministic replay";
+          data.cacheHit
+            ? "Semantic cache hit ($0 LLM)"
+            : data.modeUsed === "live_gemini"
+              ? "Live Gemini"
+              : data.modeUsed?.startsWith("byok_")
+                ? "BYOK LLM"
+                : "Deterministic replay";
 
         toast.success(
           data.pausedForApproval
@@ -223,6 +258,7 @@ export function WorkspaceLiveProvider({
     []
   );
 
+  // Global keyboard shortcuts: Cmd/Ctrl+K (Command Palette), Alt+N (New HITL agent run via event.code)
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
@@ -230,7 +266,7 @@ export function WorkspaceLiveProvider({
         setCommandOpen((prev) => !prev);
         return;
       }
-      if (event.altKey && !event.ctrlKey && !event.metaKey && event.code === "KeyR") {
+      if (event.altKey && !event.ctrlKey && !event.metaKey && event.code === "KeyN") {
         event.preventDefault();
         void runDemoAgent("refund_1420");
       }
@@ -244,12 +280,14 @@ export function WorkspaceLiveProvider({
     [checkpoints]
   );
 
+  const effectiveSseStatus = shouldStream ? sseStatus : "paused";
+
   const value = useMemo<WorkspaceLiveContextValue>(
     () => ({
       shell: initialShell,
       checkpoints,
       pendingCount,
-      sseStatus,
+      sseStatus: effectiveSseStatus,
       policy,
       setCheckpoints,
       isRunningAgent,
@@ -263,7 +301,7 @@ export function WorkspaceLiveProvider({
       initialShell,
       checkpoints,
       pendingCount,
-      sseStatus,
+      effectiveSseStatus,
       policy,
       isRunningAgent,
       runDemoAgent,

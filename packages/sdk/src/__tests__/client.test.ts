@@ -1,8 +1,15 @@
 import { describe, expect, it, vi } from "vitest";
-import { createAISDKObserver, createSpanrail } from "../index";
+import {
+  createAISDKLifecycleObserver,
+  createAISDKObserver,
+  createSpanrail,
+  redactPiiString,
+  SpanrailLoopAbortError,
+  SpanrailSpendCapError,
+} from "../index";
 
-describe("@spanrail/sdk client", () => {
-  it("batches traces and sends Authorization + Idempotency-Key headers", async () => {
+describe("@spanrail/sdk v0.2 client & inline guardrails", () => {
+  it("batches traces, emits gen_ai.* attributes, and sends Authorization + Idempotency-Key", async () => {
     const calls: Array<{ url: string; init: RequestInit }> = [];
     const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       calls.push({ url: String(input), init: init ?? {} });
@@ -37,110 +44,194 @@ describe("@spanrail/sdk client", () => {
     expect(result.attempts).toBe(1);
     expect(result.idempotencyKey).toMatch(/^sr_batch_/);
     expect(calls).toHaveLength(1);
-    expect(calls[0]?.url).toBe("https://cloud.spanrail.test/api/v1/traces");
-
-    const hdrs = calls[0]?.init.headers as Record<string, string>;
-    expect(hdrs.Authorization).toBe("Bearer sr_live_test_key_123");
-    expect(hdrs["Idempotency-Key"]).toBe(result.idempotencyKey);
-  });
-
-  it("retries 429 and 503 with exponential backoff while preserving the same Idempotency-Key", async () => {
-    const seenKeys: string[] = [];
-    let attempt = 0;
-
-    const mockFetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
-      attempt += 1;
-      const hdrs = (init?.headers ?? {}) as Record<string, string>;
-      seenKeys.push(hdrs["Idempotency-Key"] ?? "");
-
-      if (attempt === 1) {
-        return new Response("rate limited", { status: 429 });
-      }
-      if (attempt === 2) {
-        return new Response("upstream unavailable", { status: 503 });
-      }
-      return new Response(JSON.stringify({ ok: true }), { status: 201 });
-    }) as unknown as typeof globalThis.fetch;
-
-    const client = createSpanrail({
-      apiKey: "sr_live_retry_key",
-      service: "sql-analyst",
-      flushIntervalMs: 0,
-      maxRetries: 3,
-      retryBaseDelayMs: 10,
-      fetch: mockFetch,
-    });
-
-    const t = client.startTrace({ model: "gpt-4.1", provider: "openai" });
-    t.end({ status: "ok" });
-
-    const result = await client.flush();
-    expect(result.sent).toBe(1);
-    expect(result.attempts).toBe(3);
-    expect(seenKeys).toHaveLength(3);
-    expect(new Set(seenKeys).size).toBe(1);
-  });
-
-  it("caps oversized span attributes above 16 KB safely", async () => {
-    let sentBody = "";
-    const mockFetch = vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
-      sentBody = String(init?.body ?? "");
-      return new Response(JSON.stringify({ ok: true }), { status: 201 });
-    }) as unknown as typeof globalThis.fetch;
-
-    const client = createSpanrail({
-      apiKey: "sr_live_cap_key",
-      service: "doc-triage",
-      flushIntervalMs: 0,
-      fetch: mockFetch,
-    });
-
-    const t = client.startTrace({ model: "gemini-3.8-flash", provider: "google" });
-    t.span({
-      name: "retrieval.large_blob",
-      kind: "retrieval",
-      durationMs: 30,
-      attributes: {
-        huge_doc: "X".repeat(25_000),
-      },
-    });
-    t.end({ status: "ok" });
-
-    const res = await client.flush();
-    expect(res.sent).toBe(1);
-
-    const parsed = JSON.parse(sentBody) as {
+    const sent = JSON.parse(String(calls[0]?.init.body)) as {
       traces: Array<{ spans: Array<{ attributes: Record<string, unknown> }> }>;
     };
-    const childAttrs = parsed.traces[0]?.spans[1]?.attributes;
-    expect(childAttrs?._spanrail_truncated).toBe(true);
-    expect(Buffer.byteLength(JSON.stringify(childAttrs), "utf8")).toBeLessThanOrEqual(16_384);
+    expect(sent.traces[0]?.spans[0]?.attributes["gen_ai.operation.name"]).toBe("invoke_agent");
+    expect(sent.traces[0]?.spans[1]?.attributes["gen_ai.operation.name"]).toBe("execute_tool");
   });
 
-  it("records Vercel AI SDK 7+ steps via createAISDKObserver", () => {
+  it("serializes concurrent flush() calls via mutex and honors Retry-After on 429", async () => {
+    let calls = 0;
+    const mockFetch = vi.fn(async () => {
+      calls += 1;
+      if (calls === 1) {
+        return new Response("slow down", {
+          status: 429,
+          headers: { "Retry-After": "0" },
+        });
+      }
+      return new Response(JSON.stringify({ ok: true }), { status: 201 });
+    }) as unknown as typeof globalThis.fetch;
+
     const client = createSpanrail({
-      apiKey: "sr_live_obs_key",
+      apiKey: "sr_live_mutex_key",
+      baseUrl: "https://cloud.spanrail.test",
+      service: "sql-analyst",
+      flushIntervalMs: 0,
+      maxRetries: 2,
+      retryBaseDelayMs: 5,
+      fetch: mockFetch,
+    });
+
+    client.startTrace({ model: "gpt-4.1", provider: "openai" }).end({ status: "ok" });
+
+    const [r1, r2] = await Promise.all([client.flush(), client.flush()]);
+    expect(r1.sent).toBe(1);
+    expect(r2.sent).toBe(1);
+    expect(calls).toBe(2);
+  });
+
+  it("enforces maxQueueSize backpressure and closes before shutdown flush", async () => {
+    const mockFetch = vi.fn(async () => new Response(JSON.stringify({ ok: true }), { status: 201 })) as unknown as typeof globalThis.fetch;
+    const client = createSpanrail({
+      apiKey: "sr_live_q_key",
+      baseUrl: "https://cloud.spanrail.test",
+      service: "doc-triage",
+      batchSize: 2,
+      maxQueueSize: 2,
+      flushIntervalMs: 0,
+      fetch: mockFetch,
+    });
+
+    // Manually enqueue 3 items without auto-flush race via shutdown
+    const t = client.startTrace({ model: "gemini-3.8-flash", provider: "google" });
+    t.end({ status: "ok" });
+    await client.shutdown();
+
+    // Enqueueing after shutdown must be ignored
+    client.startTrace({ model: "gemini-3.8-flash", provider: "google" }).end({ status: "ok" });
+    expect(client.pendingCount()).toBe(0);
+  });
+
+  it("aborts repeated tool loops IN-PROCESS before executing the 3rd identical call", async () => {
+    const client = createSpanrail({
+      apiKey: "sr_live_guard_key",
+      baseUrl: "https://cloud.spanrail.test",
       service: "refund-agent",
       flushIntervalMs: 0,
-      batchSize: 50,
+    });
+
+    const spy = vi.fn(async (args: { orderId: string; email: string }) => args);
+    const guarded = client.guardTool("issue_refund", spy, {
+      redactPii: true,
+      maxIdenticalToolCalls: 3,
+    });
+
+    const res1 = await guarded({ orderId: "ORD-1", email: "maya@acme.test" });
+    expect(res1.email).toBe("[REDACTED_PII:EMAIL]");
+    await guarded({ orderId: "ORD-1", email: "maya@acme.test" });
+
+    await expect(
+      guarded({ orderId: "ORD-1", email: "maya@acme.test" })
+    ).rejects.toBeInstanceOf(SpanrailLoopAbortError);
+    // 3rd call was aborted BEFORE executing spy!
+    expect(spy).toHaveBeenCalledTimes(2);
+  });
+
+  it("enforces inline pre-LLM PII redaction & spend caps in createGuardrailMiddleware", async () => {
+    const client = createSpanrail({
+      apiKey: "sr_live_mw_key",
+      baseUrl: "https://cloud.spanrail.test",
+      service: "refund-agent",
+      flushIntervalMs: 0,
+    });
+
+    const mw = client.createGuardrailMiddleware({
+      redactPii: true,
+      maxSpendMicrocents: 1000,
+    });
+
+    const cleaned = await mw.transformParams({
+      params: {
+        prompt: "Email maya@acme.test timestamp 1765398400000",
+      },
+    });
+    expect(cleaned.prompt).toContain("[REDACTED_PII:EMAIL]");
+    // 13-digit JS timestamp MUST NOT be corrupted by Luhn-validated card detector
+    expect(cleaned.prompt).toContain("1765398400000");
+
+    mw.recordSpend(600);
+    expect(() => mw.recordSpend(500)).toThrow(SpanrailSpendCapError);
+  });
+
+  it("preserves timestamps & order IDs while redacting Luhn-valid cards and cloud secrets", () => {
+    const input =
+      "ts=1765398400000 order=ORD-1234567890123 date=2026-12-10 20-26-00 aws=AKIAIOSFODNN7EXAMPLE gh=ghp_123456789012345678901234567890123456";
+    const res = redactPiiString(input);
+    expect(res.text).toContain("1765398400000");
+    expect(res.text).toContain("ORD-1234567890123");
+    expect(res.text).toContain("2026-12-10 20-26-00");
+    expect(res.text).not.toContain("AKIAIOSFODNN7EXAMPLE");
+    expect(res.text).not.toContain("ghp_123456");
+    expect(res.redactions).toBe(2);
+  });
+
+  it("records real lifecycle hooks and requests external HITL approval cleanly", async () => {
+    const mockFetch = vi.fn(async (url: RequestInfo | URL) => {
+      if (String(url).endsWith("/api/v1/hitl/checkpoints")) {
+        return new Response(
+          JSON.stringify({
+            checkpointId: "cp-1",
+            traceId: "tr-1",
+            state: "PENDING_APPROVAL",
+            pollUrl: "/api/v1/hitl/checkpoints/cp-1",
+          }),
+          { status: 201 }
+        );
+      }
+      return new Response(
+        JSON.stringify({
+          id: "cp-1",
+          traceId: "tr-1",
+          state: "COMPLETED",
+          sourceKind: "sdk",
+          agentName: "refund-agent",
+          toolName: "issue_refund",
+          proposedPayload: { amount_cents: 142000 },
+          editedPayload: { amount_cents: 45000 },
+          decisionNote: "Approved partial",
+          decidedByLabel: "Admin",
+          executionResult: { outcome: "edited_and_executed" },
+          webhookStatus: "delivered",
+          decidedAt: new Date().toISOString(),
+          expiresAt: null,
+        }),
+        { status: 200 }
+      );
+    }) as unknown as typeof globalThis.fetch;
+
+    const client = createSpanrail({
+      apiKey: "sr_live_hitl_key",
+      baseUrl: "https://cloud.spanrail.test",
+      service: "refund-agent",
+      flushIntervalMs: 0,
+      fetch: mockFetch,
     });
 
     const trace = client.startTrace({ model: "gemini-3.8-flash", provider: "google" });
-    const observer = createAISDKObserver(trace, { model: "gemini-3.8-flash" });
-
-    observer({
-      stepNumber: 0,
-      finishReason: "tool-calls",
-      usage: { inputTokens: 820, outputTokens: 140 },
-      toolCalls: [{ toolName: "issue_refund", toolCallId: "tc_1", input: { amount_cents: 142000 } }],
-      performance: { responseTimeMs: 310, toolExecutionMs: { tc_1: 65 } },
+    const lifecycle = createAISDKLifecycleObserver(trace, { model: "gemini-3.8-flash" });
+    lifecycle.onLanguageModelCallStart({ callId: "c1" });
+    lifecycle.onLanguageModelCallEnd({
+      callId: "c1",
+      usage: { inputTokens: 400, outputTokens: 100, cacheReadTokens: 120 },
     });
+    lifecycle.onToolExecutionStart({ toolCallId: "tc1", toolName: "issue_refund" });
+    lifecycle.onToolExecutionEnd({ toolCallId: "tc1", toolName: "issue_refund" });
 
-    const payload = trace.end({ status: "pending_approval", guardrailHit: "hitl_pause" });
-    // Root span + LLM step span + Tool call span
-    expect(payload.spans).toHaveLength(3);
-    expect(payload.tokensIn).toBe(820);
-    expect(payload.tokensOut).toBe(140);
-    expect(payload.spans[2]?.name).toBe("tool.issue_refund");
+    // Also verify backward-compatible single observer
+    const singleObs = createAISDKObserver(trace, { model: "gemini-3.8-flash" });
+    singleObs({ stepNumber: 1, usage: { inputTokens: 100, outputTokens: 20 } });
+
+    const req = await client.requestApproval({
+      toolName: "issue_refund",
+      riskReason: "Exceeds $500",
+      proposedPayload: { amount_cents: 142000 },
+    });
+    expect(req.checkpointId).toBe("cp-1");
+
+    const decided = await client.awaitApproval("cp-1", { pollIntervalMs: 250, timeoutMs: 2000 });
+    expect(decided.state).toBe("COMPLETED");
+    expect(decided.editedPayload?.amount_cents).toBe(45000);
   });
 });

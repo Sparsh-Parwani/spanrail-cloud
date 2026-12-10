@@ -2,6 +2,8 @@ import type { Instrumentation } from "next";
 
 export async function register() {
   if (process.env.NEXT_RUNTIME === "nodejs") {
+    const { getServerEnv } = await import("@/lib/env");
+    getServerEnv();
     console.info(
       JSON.stringify({
         event: "spanrail.instrumentation.registered",

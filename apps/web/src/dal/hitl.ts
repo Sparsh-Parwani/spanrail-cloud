@@ -1,7 +1,7 @@
 import "server-only";
 import crypto from "node:crypto";
 import { and, desc, eq, gt, or, sql } from "drizzle-orm";
-import { assertCapability, type WorkspaceContext } from "@/dal/context";
+import { assertCapability, AuthorizationError, type WorkspaceContext } from "@/dal/context";
 import {
   getTenantPolicy,
   incrementSandboxWriteCount,
@@ -10,6 +10,11 @@ import {
 } from "@/dal/traces";
 import { db } from "@/db";
 import { hitlCheckpoints, spans, traces } from "@/db/schema";
+import { redactPiiInValue } from "@/lib/guardrails";
+
+const MAX_EDITED_PAYLOAD_BYTES = 16_384;
+const MAX_EDITED_PAYLOAD_DEPTH = 6;
+const DANGEROUS_KEYS = new Set(["__proto__", "constructor", "prototype"]);
 
 export class ConflictError extends Error {
   readonly status = 409;
@@ -20,11 +25,21 @@ export class ConflictError extends Error {
   }
 }
 
+export class PayloadValidationError extends Error {
+  readonly status = 400;
+  readonly code = "INVALID_PAYLOAD";
+  constructor(message: string) {
+    super(message);
+    this.name = "PayloadValidationError";
+  }
+}
+
 export interface HitlCheckpointDto {
   id: string;
   seq: number;
   traceId: string;
   spanId: string | null;
+  sourceKind: string;
   agentName: string;
   toolName: string;
   riskReason: string;
@@ -43,12 +58,55 @@ export interface HitlCheckpointDto {
   decidedAt: string | null;
 }
 
+export function sanitizeEditedPayload(
+  raw: Record<string, unknown> | null | undefined,
+  redactPii: boolean
+): Record<string, unknown> | null {
+  if (raw === null || raw === undefined) return null;
+
+  let serialized: string;
+  try {
+    serialized = JSON.stringify(raw);
+  } catch {
+    throw new PayloadValidationError("Edited payload is not valid serializable JSON.");
+  }
+
+  if (Buffer.byteLength(serialized, "utf8") > MAX_EDITED_PAYLOAD_BYTES) {
+    throw new PayloadValidationError("Edited payload exceeds 16 KB limit.");
+  }
+
+  function stripDangerous(value: unknown, depth: number): unknown {
+    if (depth > MAX_EDITED_PAYLOAD_DEPTH) {
+      throw new PayloadValidationError("Edited payload exceeds maximum nesting depth (6).");
+    }
+    if (Array.isArray(value)) {
+      return value.map((item) => stripDangerous(item, depth + 1));
+    }
+    if (value && typeof value === "object") {
+      const clean: Record<string, unknown> = {};
+      for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+        if (DANGEROUS_KEYS.has(k)) {
+          throw new PayloadValidationError(`Disallowed key '${k}' in edited payload.`);
+        }
+        clean[k] = stripDangerous(v, depth + 1);
+      }
+      return clean;
+    }
+    return value;
+  }
+
+  const stripped = stripDangerous(raw, 0) as Record<string, unknown>;
+  if (!redactPii) return stripped;
+  return redactPiiInValue(stripped).sanitized as Record<string, unknown>;
+}
+
 function mapCheckpointRow(row: typeof hitlCheckpoints.$inferSelect): HitlCheckpointDto {
   return {
     id: row.id,
     seq: Number(row.seq),
     traceId: row.traceId,
     spanId: row.spanId,
+    sourceKind: row.sourceKind,
     agentName: row.agentName,
     toolName: row.toolName,
     riskReason: row.riskReason,
@@ -73,6 +131,8 @@ export async function listHitlCheckpoints(
   options?: { state?: "pending" | "history" | "all"; limit?: number }
 ): Promise<HitlCheckpointDto[]> {
   assertCapability(ctx, "hitl:read");
+  if (ctx.kind === "readonly_preview") return [];
+
   const limit = Math.max(1, Math.min(100, options?.limit ?? 50));
   const tenantFilter =
     ctx.kind === "org"
@@ -105,6 +165,8 @@ export async function getHitlCheckpointsDelta(
   afterUpdatedAtMs: number
 ): Promise<HitlCheckpointDto[]> {
   assertCapability(ctx, "hitl:read");
+  if (ctx.kind === "readonly_preview") return [];
+
   const tenantFilter =
     ctx.kind === "org"
       ? eq(hitlCheckpoints.orgId, ctx.orgId)
@@ -138,6 +200,9 @@ export async function decideHitlCheckpoint(
   }
 ): Promise<{ checkpoint: HitlCheckpointDto; resumedSpanId: string }> {
   assertCapability(ctx, "hitl:decide");
+  if (ctx.kind === "readonly_preview") {
+    throw new AuthorizationError("Read-only preview cannot decide HITL checkpoints.", 403);
+  }
   await maybeTriggerSimulatedFailure(ctx);
 
   const tenantFilter =
@@ -146,50 +211,19 @@ export async function decideHitlCheckpoint(
       : eq(hitlCheckpoints.sandboxId, ctx.sandboxId);
 
   const policy = await getTenantPolicy(ctx);
+  const safeEditedPayload =
+    input.decision === "edit_approve"
+      ? sanitizeEditedPayload(input.editedPayload, policy.piiRedactionEnabled)
+      : null;
+
   const operatorLabel =
     ctx.kind === "org" ? `${ctx.userName} (${ctx.role})` : "Sandbox Operator";
   const decidedByUserId = ctx.kind === "org" ? ctx.userId : null;
 
-  if (ctx.kind === "sandbox") {
-    await incrementSandboxWriteCount(ctx.sandboxId, 1);
-  }
-
-  const intermediateState =
-    input.decision === "approve"
-      ? "APPROVED"
-      : input.decision === "edit_approve"
-        ? "EDITED_APPROVED"
-        : "REJECTED_RETRYING";
-
-  const now = new Date();
-
-  const locked = await db
-    .update(hitlCheckpoints)
-    .set({
-      state: intermediateState,
-      editedPayload:
-        input.decision === "edit_approve" ? (input.editedPayload ?? null) : null,
-      decisionNote: input.note?.trim() || null,
-      decidedByUserId,
-      decidedByLabel: operatorLabel,
-      decidedAt: now,
-      updatedAt: now,
-      version: sql`${hitlCheckpoints.version} + 1`,
-    })
-    .where(
-      and(
-        eq(hitlCheckpoints.id, input.checkpointId),
-        eq(hitlCheckpoints.state, "PENDING_APPROVAL"),
-        eq(hitlCheckpoints.version, input.expectedVersion),
-        tenantFilter
-      )
-    )
-    .returning();
-
-  const checkpoint = locked[0];
-  if (!checkpoint) {
-    const [existing] = await db
-      .select({ id: hitlCheckpoints.id, state: hitlCheckpoints.state, version: hitlCheckpoints.version })
+  // Entire optimistic-lock + span append + trace resume runs atomically in ONE Postgres transaction
+  const txOutcome = await db.transaction(async (tx) => {
+    const [existing] = await tx
+      .select()
       .from(hitlCheckpoints)
       .where(and(eq(hitlCheckpoints.id, input.checkpointId), tenantFilter))
       .limit(1);
@@ -197,85 +231,115 @@ export async function decideHitlCheckpoint(
     if (!existing) {
       throw new NotFoundError("HITL checkpoint not found for this workspace.");
     }
-    throw new ConflictError(
-      `Checkpoint already transitioned to ${existing.state} (v${existing.version}).`
-    );
-  }
+    if (existing.state !== "PENDING_APPROVAL" || existing.version !== input.expectedVersion) {
+      throw new ConflictError(
+        `Checkpoint already transitioned to ${existing.state} (v${existing.version}).`
+      );
+    }
 
-  // Execute stateless server-side resumption & append real spans to the trace
-  const effectivePayload =
-    input.decision === "edit_approve" && input.editedPayload
-      ? input.editedPayload
-      : checkpoint.proposedPayload;
+    const effectivePayload =
+      input.decision === "edit_approve" && safeEditedPayload
+        ? safeEditedPayload
+        : existing.proposedPayload;
 
-  let executionResult: Record<string, unknown>;
-  let resumedSpanName: string;
-  let resumedSpanKind: "tool" | "hitl";
+    const isDemoSimulation = existing.sourceKind !== "sdk";
+    let executionResult: Record<string, unknown>;
+    let resumedSpanName: string;
+    let resumedSpanKind: "tool" | "hitl";
 
-  if (input.decision === "reject") {
-    const safeCapCents = Math.max(5_000, policy.hitlSpendThresholdCents - 5_000);
-    const replanPayload =
-      checkpoint.toolName === "issue_refund"
-        ? {
-            ...checkpoint.proposedPayload,
-            amount_cents: Math.min(
-              Number(checkpoint.proposedPayload.amount_cents ?? safeCapCents),
-              safeCapCents
-            ),
-            replan_mode: "bounded_policy_cap",
-          }
-        : {
-            ...checkpoint.proposedPayload,
-            dry_run_only: true,
-            replan_mode: "read_only_fallback",
-          };
+    if (input.decision === "reject") {
+      const safeCapCents = Math.max(5_000, policy.hitlSpendThresholdCents - 5_000);
+      const replanPayload =
+        existing.toolName === "issue_refund"
+          ? {
+              ...existing.proposedPayload,
+              amount_cents: Math.min(
+                Number(existing.proposedPayload.amount_cents ?? safeCapCents),
+                safeCapCents
+              ),
+              replan_mode: "bounded_policy_cap",
+            }
+          : {
+              ...existing.proposedPayload,
+              dry_run_only: true,
+              replan_mode: "read_only_fallback",
+            };
 
-    executionResult = {
-      outcome: "rejected_and_replanned",
-      retry_attempts: 1,
-      operator_note: input.note?.trim() || "Rejected by operator — bounded policy retry executed.",
-      replanned_payload: replanPayload,
-      settlement_id: `rpl_${crypto.randomBytes(5).toString("hex")}`,
-      resumed_at: new Date().toISOString(),
-    };
-    resumedSpanName = `hitl.bounded_retry:${checkpoint.toolName}`;
-    resumedSpanKind = "hitl";
-  } else {
-    executionResult = {
-      outcome: input.decision === "edit_approve" ? "edited_and_executed" : "approved_and_executed",
-      tool: checkpoint.toolName,
-      executed_payload: effectivePayload,
-      settlement_id: `exe_${crypto.randomBytes(5).toString("hex")}`,
-      approved_by: operatorLabel,
-      resumed_at: new Date().toISOString(),
-    };
-    resumedSpanName = `tool.${checkpoint.toolName}:resumed`;
-    resumedSpanKind = "tool";
-  }
+      executionResult = {
+        mode: isDemoSimulation ? "sandbox_demo_simulation" : "external_sdk_decision",
+        outcome: "rejected_and_replanned",
+        retry_attempts: 1,
+        operator_note: input.note?.trim() || "Rejected by operator — bounded policy retry executed.",
+        replanned_payload: replanPayload,
+        settlement_id: `${isDemoSimulation ? "demo_" : ""}rpl_${crypto.randomBytes(5).toString("hex")}`,
+        resumed_at: new Date().toISOString(),
+      };
+      resumedSpanName = `hitl.bounded_retry:${existing.toolName}`;
+      resumedSpanKind = "hitl";
+    } else {
+      executionResult = {
+        mode: isDemoSimulation ? "sandbox_demo_simulation" : "external_sdk_decision",
+        outcome: input.decision === "edit_approve" ? "edited_and_executed" : "approved_and_executed",
+        tool: existing.toolName,
+        executed_payload: effectivePayload,
+        settlement_id: `${isDemoSimulation ? "demo_" : ""}exe_${crypto.randomBytes(5).toString("hex")}`,
+        approved_by: operatorLabel,
+        resumed_at: new Date().toISOString(),
+      };
+      resumedSpanName = `tool.${existing.toolName}:resumed`;
+      resumedSpanKind = "tool";
+    }
 
-  const [traceRow] = await db
-    .select({ id: traces.id, latencyMs: traces.latencyMs, tokensOut: traces.tokensOut })
-    .from(traces)
-    .where(eq(traces.id, checkpoint.traceId))
-    .limit(1);
+    const now = new Date();
+    const [updatedCheckpoint] = await tx
+      .update(hitlCheckpoints)
+      .set({
+        state: "COMPLETED",
+        editedPayload: safeEditedPayload,
+        decisionNote: input.note?.trim() || null,
+        decidedByUserId,
+        decidedByLabel: operatorLabel,
+        decidedAt: now,
+        updatedAt: now,
+        executionResult,
+        version: sql`${hitlCheckpoints.version} + 1`,
+      })
+      .where(
+        and(
+          eq(hitlCheckpoints.id, input.checkpointId),
+          eq(hitlCheckpoints.state, "PENDING_APPROVAL"),
+          eq(hitlCheckpoints.version, input.expectedVersion),
+          tenantFilter
+        )
+      )
+      .returning();
 
-  const [rootSpan] = await db
-    .select({ id: spans.id })
-    .from(spans)
-    .where(and(eq(spans.traceId, checkpoint.traceId), sql`${spans.parentSpanId} IS NULL`))
-    .limit(1);
+    if (!updatedCheckpoint) {
+      throw new ConflictError("Checkpoint was concurrently modified by another operator.");
+    }
 
-  const resumedSpanId = crypto.randomUUID();
-  const synthSpanId = crypto.randomUUID();
-  const baseOffset = Math.max(120, traceRow?.latencyMs ?? 800);
-  const resumeDurationMs = input.decision === "reject" ? 185 : 94;
-  const synthDurationMs = 112;
+    const [traceRow] = await tx
+      .select({ id: traces.id, latencyMs: traces.latencyMs, tokensOut: traces.tokensOut })
+      .from(traces)
+      .where(eq(traces.id, existing.traceId))
+      .limit(1);
 
-  const [finalCheckpoint] = await db.transaction(async (tx) => {
+    const [rootSpan] = await tx
+      .select({ id: spans.id })
+      .from(spans)
+      .where(and(eq(spans.traceId, existing.traceId), sql`${spans.parentSpanId} IS NULL`))
+      .limit(1);
+
+    const resumedSpanId = crypto.randomUUID();
+    const synthSpanId = crypto.randomUUID();
+    const baseOffset = Math.max(120, traceRow?.latencyMs ?? 800);
+    const resumeDurationMs = input.decision === "reject" ? 185 : 94;
+    const synthDurationMs = 112;
+
     await tx.insert(spans).values([
       {
         id: resumedSpanId,
-        traceId: checkpoint.traceId,
+        traceId: existing.traceId,
         parentSpanId: rootSpan?.id ?? null,
         name: resumedSpanName,
         kind: resumedSpanKind,
@@ -294,7 +358,7 @@ export async function decideHitlCheckpoint(
       },
       {
         id: synthSpanId,
-        traceId: checkpoint.traceId,
+        traceId: existing.traceId,
         parentSpanId: rootSpan?.id ?? null,
         name: "llm.resume_synthesis",
         kind: "llm",
@@ -303,9 +367,9 @@ export async function decideHitlCheckpoint(
         durationMs: synthDurationMs,
         tokensIn: 240,
         tokensOut: 88,
-        costMicrocents: 106,
+        costMicrocents: 510,
         attributesJson: {
-          resumed_from_checkpoint_id: checkpoint.id,
+          resumed_from_checkpoint_id: existing.id,
           finish_reason: "stop",
         },
       },
@@ -318,26 +382,17 @@ export async function decideHitlCheckpoint(
         latencyMs: baseOffset + resumeDurationMs + synthDurationMs,
         tokensOut: (traceRow?.tokensOut ?? 0) + 88,
       })
-      .where(
-        and(
-          eq(traces.id, checkpoint.traceId),
-          eq(traces.isFixtureBase, false)
-        )
-      );
+      .where(and(eq(traces.id, existing.traceId), eq(traces.isFixtureBase, false)));
 
-    return tx
-      .update(hitlCheckpoints)
-      .set({
-        state: "COMPLETED",
-        executionResult,
-        updatedAt: new Date(),
-      })
-      .where(eq(hitlCheckpoints.id, checkpoint.id))
-      .returning();
+    return { updatedCheckpoint, resumedSpanId };
   });
 
+  if (ctx.kind === "sandbox") {
+    await incrementSandboxWriteCount(ctx.sandboxId, 1);
+  }
+
   return {
-    checkpoint: mapCheckpointRow(finalCheckpoint ?? checkpoint),
-    resumedSpanId,
+    checkpoint: mapCheckpointRow(txOutcome.updatedCheckpoint),
+    resumedSpanId: txOutcome.resumedSpanId,
   };
 }

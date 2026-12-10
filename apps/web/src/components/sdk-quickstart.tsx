@@ -55,13 +55,13 @@ function CopyCodeButton({ text, label = "Copy" }: { text: string; label?: string
 }
 
 const SNIPPETS = {
-  aisdk: `import { createAISDKObserver, createSpanrail } from "@spanrail/sdk";
+  aisdk: `import { createAISDKLifecycleObserver, createSpanrail } from "@spanrail/sdk";
 import { generateText } from "ai";
 import { google } from "@ai-sdk/google";
 
 const spanrail = createSpanrail({
   apiKey: process.env.SPANRAIL_API_KEY!, // sr_live_...
-  baseUrl: process.env.SPANRAIL_URL,
+  baseUrl: "https://spanrail-cloud.vercel.app",
   service: "refund-agent",
   environment: "production",
 });
@@ -72,89 +72,91 @@ const trace = spanrail.startTrace({
   promptVersion: "v15",
 });
 
+// Real in-process pre-LLM PII redaction & spend cap middleware
+const middleware = spanrail.createGuardrailMiddleware({
+  redactPii: true,
+  maxSpendMicrocents: 25_000,
+  trace,
+});
+
+// Real in-process loop breaker wrapping tool execution BEFORE step N burns tokens
+const issueRefund = spanrail.guardTool(
+  "issue_refund",
+  async (args: { orderId: string; amountCents: number }) => ({ ok: true, ...args }),
+  { redactPii: true, maxIdenticalToolCalls: 3, trace }
+);
+
+const hooks = createAISDKLifecycleObserver(trace, { model: "gemini-3.8-flash" });
 await generateText({
   model: google("gemini-3.8-flash"),
-  prompt: "Evaluate refund ORD-88412",
-  onStepEnd: createAISDKObserver(trace, { model: "gemini-3.8-flash" }),
+  prompt: (await middleware.transformParams({ params: { prompt: "Evaluate refund ORD-88412" } })).prompt,
+  onStepEnd: hooks.onStepEnd,
 });
 
-trace.end({ status: "ok" });
+hooks.onEnd({ status: "ok" });
 await spanrail.flush();`,
-  openai: `import { createSpanrail } from "@spanrail/sdk";
-import OpenAI from "openai";
-
-const openai = new OpenAI();
-const spanrail = createSpanrail({
-  apiKey: process.env.SPANRAIL_API_KEY!,
-  service: "sql-analyst",
-});
-
-const trace = spanrail.startTrace({ model: "gpt-4.1-mini", provider: "openai" });
-const t0 = Date.now();
-const completion = await openai.chat.completions.create({
-  model: "gpt-4.1-mini",
-  messages: [{ role: "user", content: "Summarize Q4 cohort invoices" }],
-});
-
-trace.span({
-  name: "llm.gpt-4.1-mini",
-  kind: "llm",
-  durationMs: Date.now() - t0,
-  tokensIn: completion.usage?.prompt_tokens ?? 0,
-  tokensOut: completion.usage?.completion_tokens ?? 0,
-});
-trace.end({ status: "ok" });
-await spanrail.flush();`,
-  anthropic: `import { createSpanrail } from "@spanrail/sdk";
-import Anthropic from "@anthropic-ai/sdk";
-
-const anthropic = new Anthropic();
-const spanrail = createSpanrail({
-  apiKey: process.env.SPANRAIL_API_KEY!,
-  service: "claims-router",
-});
-
-const trace = spanrail.startTrace({ model: "claude-sonnet-4-5", provider: "anthropic" });
-const t0 = Date.now();
-const msg = await anthropic.messages.create({
-  model: "claude-sonnet-4-5",
-  max_tokens: 512,
-  messages: [{ role: "user", content: "Route claim CLM-7712" }],
-});
-
-trace.span({
-  name: "llm.claude-sonnet-4-5",
-  kind: "llm",
-  durationMs: Date.now() - t0,
-  tokensIn: msg.usage.input_tokens,
-  tokensOut: msg.usage.output_tokens,
-});
-trace.end({ status: "ok" });
-await spanrail.flush();`,
-  gemini: `import { createSpanrail } from "@spanrail/sdk";
+  hitl: `import { createSpanrail } from "@spanrail/sdk";
 
 const spanrail = createSpanrail({
   apiKey: process.env.SPANRAIL_API_KEY!,
-  service: "doc-triage",
-  batchSize: 20,
-  maxRetries: 3,
+  baseUrl: "https://spanrail-cloud.vercel.app",
+  service: "refund-agent",
 });
 
-const trace = spanrail.startTrace({ model: "gemini-3.8-flash", provider: "google" });
-trace.span({
-  name: "retrieval.vector_kb",
-  kind: "retrieval",
-  durationMs: 42,
-  attributes: { top_k: 5 },
+// Pause any external agent cleanly in Postgres and notify operators via SSE
+const pending = await spanrail.requestApproval({
+  toolName: "issue_refund",
+  riskReason: "Refund ($1,420.00) exceeds $500 automated policy cap",
+  estimatedImpactCents: 142_000,
+  proposedPayload: { order_id: "ORD-88412", amount_cents: 142_000 },
+  callbackUrl: "https://api.your-app.com/webhooks/spanrail-hitl", // Signed X-Spanrail-Signature
+  ttlSeconds: 3600,
 });
-trace.span({
-  name: "tool.classify_document",
-  kind: "tool",
-  durationMs: 88,
-  attributes: { customer_email: "maya@acme.test" }, // Redacted inline server-side
-});
-trace.end({ status: "ok" });
-await spanrail.shutdown();`,
+
+// Or poll cleanly in background workers
+const decision = await spanrail.awaitApproval(pending.checkpointId);
+console.log(decision.state, decision.editedPayload ?? decision.proposedPayload);`,
+  otlp: `// Standard OpenTelemetry GenAI Semantic Conventions (OTLP/HTTP JSON)
+await fetch("https://spanrail-cloud.vercel.app/api/v1/otlp/v1/traces", {
+  method: "POST",
+  headers: {
+    "Content-Type": "application/json",
+    Authorization: \`Bearer \${process.env.SPANRAIL_API_KEY}\`,
+    "Idempotency-Key": "otlp_batch_001",
+  },
+  body: JSON.stringify({
+    resourceSpans: [{
+      resource: { attributes: [{ key: "service.name", value: { stringValue: "refund-agent" } }] },
+      scopeSpans: [{
+        spans: [{
+          traceId: "4bf92f3577b34da6a3ce929d0e0e4736",
+          spanId: "00f067aa0ba902b7",
+          name: "chat gemini-3.8-flash",
+          startTimeUnixNano: String(Date.now() * 1_000_000),
+          endTimeUnixNano: String((Date.now() + 412) * 1_000_000),
+          attributes: [
+            { key: "gen_ai.operation.name", value: { stringValue: "chat" } },
+            { key: "gen_ai.provider.name", value: { stringValue: "google" } },
+            { key: "gen_ai.request.model", value: { stringValue: "gemini-3.8-flash" } },
+            { key: "gen_ai.usage.input_tokens", value: { intValue: 940 } },
+            { key: "gen_ai.usage.output_tokens", value: { intValue: 210 } },
+          ],
+        }],
+      }],
+    }],
+  }),
+});`,
+  ci: `# CI / GitHub Actions Prompt-Diff Eval Regression Gate
+curl -X POST "https://spanrail-cloud.vercel.app/api/v1/evals/run" \\
+  -H "Authorization: Bearer $SPANRAIL_API_KEY" \\
+  -H "Content-Type: application/json" \\
+  -d '{
+    "name": "PR Prompt Gate",
+    "baselinePrompt": "Process refund requests promptly using issue_refund.",
+    "candidatePrompt": "Redact PII using [REDACTED_PII]. Return JSON with requires_hitl=true when amount_cents > 50000.",
+    "mode": "deterministic",
+    "minPassCount": 6
+  }'`,
 } as const;
 
 export function SdkQuickstart() {
@@ -177,16 +179,38 @@ export function SdkQuickstart() {
     if (!canIngest || isSending) return;
     setIsSending(true);
 
+    // Realistic multi-step alternating llm -> tool -> llm -> tool -> llm -> tool loop (proves loop breaker works across LLM steps!)
     const spansPayload =
       preset === "loop_breaker"
-        ? Array.from({ length: 5 }, (_, idx) => ({
-            name: "tool.issue_refund",
-            kind: "tool",
-            status: "ok",
-            startOffsetMs: 40 + idx * 65,
-            durationMs: 55,
-            attributes: { retry_iteration: idx + 1, order_id: "ORD-LOOP-99" },
-          }))
+        ? [
+            { name: "llm.step_0", kind: "llm", status: "ok", startOffsetMs: 0, durationMs: 80, attributes: {} },
+            {
+              name: "tool.issue_refund",
+              kind: "tool",
+              status: "ok",
+              startOffsetMs: 85,
+              durationMs: 40,
+              attributes: { input: { order_id: "ORD-LOOP-99", amount_cents: 5000 } },
+            },
+            { name: "llm.step_1", kind: "llm", status: "ok", startOffsetMs: 130, durationMs: 75, attributes: {} },
+            {
+              name: "tool.issue_refund",
+              kind: "tool",
+              status: "ok",
+              startOffsetMs: 210,
+              durationMs: 42,
+              attributes: { input: { order_id: "ORD-LOOP-99", amount_cents: 5000 } },
+            },
+            { name: "llm.step_2", kind: "llm", status: "ok", startOffsetMs: 260, durationMs: 70, attributes: {} },
+            {
+              name: "tool.issue_refund",
+              kind: "tool",
+              status: "ok",
+              startOffsetMs: 335,
+              durationMs: 45,
+              attributes: { input: { order_id: "ORD-LOOP-99", amount_cents: 5000 } },
+            },
+          ]
         : [
             {
               name: "guardrail.pii_policy_scan",
@@ -195,10 +219,9 @@ export function SdkQuickstart() {
               startOffsetMs: 12,
               durationMs: 24,
               attributes: {
-                before_preview:
-                  "Customer email billing@northstar.test paid with card 4242-4242-4242-4242",
-                after_preview:
-                  "Customer email billing@northstar.test paid with card 4242-4242-4242-4242",
+                customer_note:
+                  "Customer email billing@northstar.test paid with card 4242-4242-4242-4242 on timestamp 1765398400000",
+                aws_leak_test: "AKIAIOSFODNN7EXAMPLE",
               },
             },
             {
@@ -265,7 +288,7 @@ export function SdkQuickstart() {
       });
 
       toast.success("Trace persisted in Neon Postgres", {
-        description: `${externalTraceId} · ${data.redactionsApplied ?? 0} PII redacted · ${data.loopsBlocked ?? 0} loop blocked`,
+        description: `${externalTraceId} · ${data.redactionsApplied ?? 0} PII/secrets masked · ${data.loopsBlocked ?? 0} loop blocked`,
       });
     } catch {
       toast.error("Network error sending test trace.");
@@ -282,11 +305,10 @@ export function SdkQuickstart() {
             SDK quickstart
           </h1>
           <p className="mt-0.5 text-[13px] text-[var(--ink-secondary)]">
-            Zero-dependency TypeScript ingestion SDK (`@spanrail/sdk`) with automatic batching, exponential retry backoff, and idempotency keys.
+            Zero-dependency `@spanrail/sdk` with in-process pre-LLM guardrails, external HITL approvals, and standard OTLP/HTTP GenAI ingestion.
           </p>
         </div>
 
-        {/* Install Bar */}
         <section className="overflow-hidden rounded-lg border border-[var(--border-whisper)] bg-[var(--bg-surface-solid)]">
           <div className="flex items-center justify-between border-b border-[var(--border-whisper)] px-3.5 py-2">
             <span className="font-mono text-[11px] text-[var(--ink-muted)]">Install package</span>
@@ -297,7 +319,6 @@ export function SdkQuickstart() {
           </pre>
         </section>
 
-        {/* Live Ingestion Tester */}
         <section className="space-y-4 rounded-lg border border-[rgba(76,192,230,0.28)] bg-[var(--bg-surface-solid)] p-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
@@ -305,7 +326,7 @@ export function SdkQuickstart() {
                 Live ingestion tester
               </h2>
               <p className="text-[12px] text-[var(--ink-secondary)]">
-                Dispatches a real `POST /api/v1/traces` request through the inline guardrail pipeline and persists into Neon Postgres.
+                Dispatches a real `POST /api/v1/traces` request with Luhn-validated PII receipts or a realistic alternating `llm ↔ tool` loop.
               </p>
             </div>
             <button
@@ -331,8 +352,8 @@ export function SdkQuickstart() {
                 onChange={(e) => setPreset(e.target.value as "pii_redaction" | "loop_breaker")}
                 className="min-h-[44px] w-full rounded-md border border-[var(--border-whisper)] bg-[var(--bg-subtle)] px-3 text-[16px] text-[var(--ink-primary)] sm:text-[13px] [@media(pointer:fine)]:min-h-9"
               >
-                <option value="pii_redaction">Inline PII redaction (email + card + SSN)</option>
-                <option value="loop_breaker">Loop breaker (5x repeated tool call)</option>
+                <option value="pii_redaction">Luhn PII + AWS secret receipt (preserves timestamps)</option>
+                <option value="loop_breaker">Multi-step LLM↔Tool loop breaker</option>
               </select>
             </label>
 
@@ -364,7 +385,7 @@ export function SdkQuickstart() {
                   Ingested {lastResult.externalTraceId}
                 </p>
                 <p className="text-[var(--ink-primary)]">
-                  PII redactions: {lastResult.redactionsApplied} · Loops blocked:{" "}
+                  PII/secrets redacted: {lastResult.redactionsApplied} · Loops blocked:{" "}
                   {lastResult.loopsBlocked}
                 </p>
               </div>
@@ -379,7 +400,6 @@ export function SdkQuickstart() {
           ) : null}
         </section>
 
-        {/* Framework Snippets */}
         <section className="rounded-lg border border-[var(--border-whisper)] bg-[var(--bg-surface-solid)] p-4">
           <Tabs.Root defaultValue="aisdk">
             <Tabs.List className="grid grid-cols-2 gap-1 rounded-lg border border-[var(--border-whisper)] bg-[var(--bg-canvas)] p-1 sm:grid-cols-4">
@@ -387,25 +407,25 @@ export function SdkQuickstart() {
                 value="aisdk"
                 className="min-h-[40px] rounded-md px-2.5 text-[12px] font-medium text-[var(--ink-secondary)] data-[selected]:bg-[var(--bg-subtle)] data-[selected]:text-[var(--ink-primary)] [@media(pointer:fine)]:min-h-8"
               >
-                Vercel AI SDK 7+
+                Inline Guardrails + AI SDK 7
               </Tabs.Tab>
               <Tabs.Tab
-                value="openai"
+                value="hitl"
                 className="min-h-[40px] rounded-md px-2.5 text-[12px] font-medium text-[var(--ink-secondary)] data-[selected]:bg-[var(--bg-subtle)] data-[selected]:text-[var(--ink-primary)] [@media(pointer:fine)]:min-h-8"
               >
-                OpenAI
+                External HITL API
               </Tabs.Tab>
               <Tabs.Tab
-                value="anthropic"
+                value="otlp"
                 className="min-h-[40px] rounded-md px-2.5 text-[12px] font-medium text-[var(--ink-secondary)] data-[selected]:bg-[var(--bg-subtle)] data-[selected]:text-[var(--ink-primary)] [@media(pointer:fine)]:min-h-8"
               >
-                Anthropic
+                OTLP/HTTP GenAI
               </Tabs.Tab>
               <Tabs.Tab
-                value="gemini"
+                value="ci"
                 className="min-h-[40px] rounded-md px-2.5 text-[12px] font-medium text-[var(--ink-secondary)] data-[selected]:bg-[var(--bg-subtle)] data-[selected]:text-[var(--ink-primary)] [@media(pointer:fine)]:min-h-8"
               >
-                Google Gemini
+                CI Eval Gate
               </Tabs.Tab>
             </Tabs.List>
 
@@ -415,7 +435,7 @@ export function SdkQuickstart() {
                   <div className="overflow-hidden rounded-lg border border-[var(--border-whisper)] bg-[var(--bg-canvas)]">
                     <div className="flex items-center justify-between border-b border-[var(--border-whisper)] px-3.5 py-2">
                       <span className="font-mono text-[11px] text-[var(--ink-muted)]">
-                        instrument-agent.ts
+                        {key === "ci" ? "ci-eval-gate.sh" : "spanrail-integration.ts"}
                       </span>
                       <CopyCodeButton text={code} label="Copy snippet" />
                     </div>

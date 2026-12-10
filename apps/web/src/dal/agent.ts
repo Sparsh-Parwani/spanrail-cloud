@@ -7,12 +7,17 @@ import { createAISDKObserver, createSpanrail } from "@spanrail/sdk";
 import { generateText, isStepCount, tool } from "ai";
 import { and, eq, sql } from "drizzle-orm";
 import { z } from "zod";
-import { assertCapability, type WorkspaceContext } from "@/dal/context";
+import { assertCapability, AuthorizationError, type WorkspaceContext } from "@/dal/context";
 import { consumeRateLimitBucket } from "@/dal/sandbox";
+import {
+  buildSemanticCacheKey,
+  lookupSemanticCache,
+  storeSemanticCache,
+} from "@/dal/semantic-cache";
 import { getTenantPolicy, ingestTraceBatch } from "@/dal/traces";
 import { db } from "@/db";
 import { hitlCheckpoints, sandboxTenants, spans } from "@/db/schema";
-import { estimateCostMicrocents } from "@/lib/guardrails";
+import { estimateCostMicrocents, redactPiiInString } from "@/lib/guardrails";
 
 export const runAgentRequestSchema = z.object({
   scenario: z
@@ -30,6 +35,25 @@ export const runAgentRequestSchema = z.object({
 
 export type RunAgentRequest = z.infer<typeof runAgentRequestSchema>;
 
+function classifyProviderError(
+  err: unknown
+): "PROVIDER_TIMEOUT" | "PROVIDER_AUTH_FAILED" | "PROVIDER_ERROR" {
+  const name = err instanceof Error ? err.name : "";
+  const msg = err instanceof Error ? err.message.toLowerCase() : "";
+  if (name === "TimeoutError" || name === "AbortError" || msg.includes("timeout")) {
+    return "PROVIDER_TIMEOUT";
+  }
+  if (
+    msg.includes("401") ||
+    msg.includes("403") ||
+    msg.includes("api key") ||
+    msg.includes("unauthorized")
+  ) {
+    return "PROVIDER_AUTH_FAILED";
+  }
+  return "PROVIDER_ERROR";
+}
+
 interface ScenarioBlueprint {
   agentName: string;
   toolName: string;
@@ -38,7 +62,7 @@ interface ScenarioBlueprint {
   confidenceBps: number;
   irreversible: boolean;
   defaultProposedPayload: Record<string, unknown>;
-  riskSummary: (thresholdCents: number, minConfBps: number) => string;
+  riskSummary: (impactCents: number, thresholdCents: number, minConfBps: number) => string;
 }
 
 const SCENARIOS: Record<RunAgentRequest["scenario"], ScenarioBlueprint> = {
@@ -58,8 +82,8 @@ const SCENARIOS: Record<RunAgentRequest["scenario"], ScenarioBlueprint> = {
       reason: "duplicate_enterprise_invoice",
       notify_customer: true,
     },
-    riskSummary: (thresholdCents, minConfBps) =>
-      `Proposed refund ($1,420.00) exceeds policy threshold ($${(thresholdCents / 100).toFixed(2)}) and confidence (68.4%) is below ${(minConfBps / 100).toFixed(1)}%.`,
+    riskSummary: (impactCents, thresholdCents, minConfBps) =>
+      `Proposed refund ($${(impactCents / 100).toFixed(2)}) exceeds policy threshold ($${(thresholdCents / 100).toFixed(2)}) and confidence (68.4%) is below ${(minConfBps / 100).toFixed(1)}%.`,
   },
   sql_write_prod: {
     agentName: "sql-analyst",
@@ -76,7 +100,7 @@ const SCENARIOS: Record<RunAgentRequest["scenario"], ScenarioBlueprint> = {
       estimated_rows: 1842,
       dry_run_passed: true,
     },
-    riskSummary: (_thresholdCents, minConfBps) =>
+    riskSummary: (_impactCents, _thresholdCents, minConfBps) =>
       `Irreversible SQL UPDATE affects 1,842 production billing rows with confidence 74.1% (< ${(minConfBps / 100).toFixed(1)}%).`,
   },
   wire_payout_escalation: {
@@ -94,8 +118,8 @@ const SCENARIOS: Record<RunAgentRequest["scenario"], ScenarioBlueprint> = {
       destination_masked: "acct_****8821",
       priority: "same_day_wire",
     },
-    riskSummary: (thresholdCents, minConfBps) =>
-      `Same-day wire payout ($2,850.00) exceeds policy threshold ($${(thresholdCents / 100).toFixed(2)}) with confidence 71.2% (< ${(minConfBps / 100).toFixed(1)}%).`,
+    riskSummary: (impactCents, thresholdCents, minConfBps) =>
+      `Same-day wire payout ($${(impactCents / 100).toFixed(2)}) exceeds policy threshold ($${(thresholdCents / 100).toFixed(2)}) with confidence 71.2% (< ${(minConfBps / 100).toFixed(1)}%).`,
   },
 };
 
@@ -107,10 +131,15 @@ async function acquireLiveLlmSlot(ctx: WorkspaceContext): Promise<{
   allowed: boolean;
   reason?: string;
 }> {
+  if (ctx.kind === "readonly_preview") {
+    return { allowed: false, reason: "readonly_preview" };
+  }
+
   const globalCap = await consumeRateLimitBucket({
     key: `global_gemini_daily:${todayUtcKey()}`,
     limit: 200,
     windowMs: 24 * 60 * 60 * 1000,
+    cost: 1,
   });
   if (!globalCap.allowed) {
     return { allowed: false, reason: "daily_server_llm_budget_reached" };
@@ -133,6 +162,7 @@ async function acquireLiveLlmSlot(ctx: WorkspaceContext): Promise<{
       key: `org_gemini_daily:${ctx.orgId}:${todayUtcKey()}`,
       limit: 5,
       windowMs: 24 * 60 * 60 * 1000,
+      cost: 1,
     });
     if (!orgCap.allowed) {
       return { allowed: false, reason: "org_daily_server_llm_cap_reached" };
@@ -144,33 +174,55 @@ async function acquireLiveLlmSlot(ctx: WorkspaceContext): Promise<{
 
 export async function runHitlDemoAgent(
   ctx: WorkspaceContext,
-  input: RunAgentRequest
+  input: RunAgentRequest,
+  requestSignal?: AbortSignal
 ): Promise<{
   traceId: string;
   externalTraceId: string;
   checkpointId: string | null;
   pausedForApproval: boolean;
-  modeUsed: "live_gemini" | "byok_openai" | "byok_anthropic" | "byok_google" | "deterministic";
+  cacheHit: boolean;
+  modeUsed: "live_gemini" | "byok_openai" | "byok_anthropic" | "byok_google" | "deterministic" | "semantic_cache";
   fallbackReason?: string;
 }> {
   assertCapability(ctx, "hitl:trigger");
+  if (ctx.kind === "readonly_preview") {
+    throw new AuthorizationError("Read-only preview cannot run agents.", 403);
+  }
 
   const scenario = SCENARIOS[input.scenario];
   const policy = await getTenantPolicy(ctx);
-  const requiresHitl =
-    scenario.estimatedImpactCents > policy.hitlSpendThresholdCents ||
-    scenario.confidenceBps < policy.hitlMinConfidenceBps;
 
-  let modeUsed: "live_gemini" | "byok_openai" | "byok_anthropic" | "byok_google" | "deterministic" =
-    "deterministic";
+  const redactedPromptResult = policy.piiRedactionEnabled
+    ? redactPiiInString(scenario.userPrompt)
+    : { text: scenario.userPrompt, redactions: 0 };
+  const promptForModel = redactedPromptResult.text;
+
+  let modeUsed:
+    | "live_gemini"
+    | "byok_openai"
+    | "byok_anthropic"
+    | "byok_google"
+    | "deterministic"
+    | "semantic_cache" = "deterministic";
   let fallbackReason: string | undefined;
   let modelId = process.env.GEMINI_MODEL_ID?.trim() || "gemini-3.8-flash";
   let providerName: "google" | "openai" | "anthropic" | "deterministic" = "deterministic";
   let proposedPayload: Record<string, unknown> = { ...scenario.defaultProposedPayload };
 
-  // Capture @spanrail/sdk flush payloads in-process and route into the exact production ingestTraceBatch()
-  let capturedIngestResult: Awaited<ReturnType<typeof ingestTraceBatch>> | null = null;
+  // Real Semantic Cache Check (wired directly to guardrail_policies.semantic_cache_enabled)
+  const cacheKeyHash = buildSemanticCacheKey({
+    serviceName: scenario.agentName,
+    model: modelId,
+    promptVersion: "v15",
+    prompt: promptForModel,
+  });
 
+  const cachedPlan = policy.semanticCacheEnabled
+    ? await lookupSemanticCache(ctx, cacheKeyHash)
+    : null;
+
+  let capturedIngestResult: Awaited<ReturnType<typeof ingestTraceBatch>> | null = null;
   const inProcessFetch = (async (_url: RequestInfo | URL, init?: RequestInit) => {
     const rawBody = JSON.parse(String(init?.body ?? "{}"));
     const idempotencyKey =
@@ -188,6 +240,7 @@ export async function runHitlDemoAgent(
 
   const sdkClient = createSpanrail({
     apiKey: "sr_internal_dogfood",
+    baseUrl: "http://localhost:3000",
     service: scenario.agentName,
     environment: ctx.kind === "sandbox" ? "sandbox" : "production",
     batchSize: 10,
@@ -196,11 +249,17 @@ export async function runHitlDemoAgent(
     fetch: inProcessFetch,
   });
 
-  // Decide execution engine: BYOK -> Server Gemini -> Deterministic Replay
-  let liveModel: ReturnType<ReturnType<typeof createGoogle>> | ReturnType<ReturnType<typeof createOpenAI>> | ReturnType<ReturnType<typeof createAnthropic>> | null = null;
+  let liveModel:
+    | ReturnType<ReturnType<typeof createGoogle>>
+    | ReturnType<ReturnType<typeof createOpenAI>>
+    | ReturnType<ReturnType<typeof createAnthropic>>
+    | null = null;
 
-  if (input.mode === "byok" && input.byok) {
-    // Ephemeral in-memory only — NEVER logged or persisted
+  if (cachedPlan) {
+    modeUsed = "semantic_cache";
+    providerName = "deterministic";
+    proposedPayload = cachedPlan.responseJson;
+  } else if (input.mode === "byok" && input.byok) {
     if (input.byok.provider === "openai") {
       modelId = input.byok.model?.trim() || "gpt-4.1-mini";
       liveModel = createOpenAI({ apiKey: input.byok.apiKey })(modelId);
@@ -236,52 +295,79 @@ export async function runHitlDemoAgent(
   const traceHandle = sdkClient.startTrace({
     name: `${scenario.agentName}.execute`,
     promptVersion: "v15",
-    model: liveModel ? modelId : "spanrail-deterministic-v1",
-    provider: liveModel ? providerName : "deterministic",
+    model: cachedPlan
+      ? "spanrail-cache-v1"
+      : liveModel
+        ? modelId
+        : "spanrail-deterministic-v1",
+    provider: cachedPlan ? "deterministic" : liveModel ? providerName : "deterministic",
     confidenceBps: scenario.confidenceBps,
-    tags: [input.scenario, requiresHitl ? "hitl_pause" : "auto_approved"],
+    tags: [input.scenario, ...(cachedPlan ? ["semantic_cache"] : [])],
   });
 
-  // Always record pre-execution retrieval + inline PII guardrail spans
   traceHandle.span({
     name: "context.policy_retrieve",
     kind: "retrieval",
     status: "ok",
-    startOffsetMs: 6,
-    durationMs: 38,
+    startOffsetMs: 4,
+    durationMs: 12,
     attributes: {
       scenario: input.scenario,
       policy_spend_threshold_cents: policy.hitlSpendThresholdCents,
       policy_min_confidence_bps: policy.hitlMinConfidenceBps,
+      semantic_cache_enabled: policy.semanticCacheEnabled,
     },
   });
 
   traceHandle.span({
-    name: "guardrail.pii_policy_scan",
+    name: "guardrail.inline_pii_pre_llm",
     kind: "guardrail",
     status: "ok",
-    startOffsetMs: 44,
-    durationMs: 19,
+    startOffsetMs: 16,
+    durationMs: 8,
     attributes: {
       policy: "inline_pii_v2",
-      prompt_excerpt: scenario.userPrompt,
+      stage: "pre_llm_dispatch",
+      redactions: redactedPromptResult.redactions,
+      sanitized_prompt_excerpt: promptForModel,
     },
   });
 
-  if (liveModel) {
+  if (cachedPlan) {
+    traceHandle.span({
+      name: "guardrail.semantic_cache",
+      kind: "guardrail",
+      status: "cached",
+      startOffsetMs: 24,
+      durationMs: 9,
+      tokensIn: 0,
+      tokensOut: 0,
+      costMicrocents: 0,
+      attributes: {
+        cache_hit: true,
+        cache_entry_id: cachedPlan.id,
+        hit_count: cachedPlan.hitCount,
+        saved_microcents: estimateCostMicrocents(modelId, 1240, 290),
+      },
+    });
+  } else if (liveModel) {
     try {
       const observer = createAISDKObserver(traceHandle, {
         model: modelId,
         costEstimator: (tIn, tOut) => estimateCostMicrocents(modelId, tIn, tOut),
       });
 
+      const combinedSignal = requestSignal
+        ? AbortSignal.any([requestSignal, AbortSignal.timeout(15_000)])
+        : AbortSignal.timeout(15_000);
+
       await generateText({
         model: liveModel,
         instructions:
           "You are a production operations agent governed by Spanrail Cloud. Call propose_sensitive_action with the exact structured parameters requested by the user. Never include raw emails or payment card numbers in your rationale.",
-        prompt: scenario.userPrompt,
+        prompt: promptForModel,
         maxOutputTokens: 700,
-        abortSignal: AbortSignal.timeout(15_000),
+        abortSignal: combinedSignal,
         stopWhen: isStepCount(2),
         onStepEnd: observer,
         tools: {
@@ -301,30 +387,36 @@ export async function runHitlDemoAgent(
                 ...(args.target_ref ? { target_ref: args.target_ref } : {}),
                 agent_summary: args.summary,
               };
+              const proposedAmount = Number(
+                proposedPayload.amount_cents ?? scenario.estimatedImpactCents
+              );
+              const needsGate =
+                proposedAmount > policy.hitlSpendThresholdCents ||
+                scenario.confidenceBps < policy.hitlMinConfidenceBps;
               return {
-                intercepted: requiresHitl,
-                verdict: requiresHitl ? "PENDING_APPROVAL" : "AUTO_EXECUTED",
+                intercepted: needsGate,
+                verdict: needsGate ? "PENDING_APPROVAL" : "AUTO_EXECUTED",
               };
             },
           }),
         },
       });
     } catch (error) {
-      // Clean non-blocking fallback to deterministic replay if live LLM fails or times out
+      const safeCode = classifyProviderError(error);
       modeUsed = "deterministic";
       providerName = "deterministic";
-      fallbackReason = error instanceof Error ? `live_llm_fallback: ${error.message.slice(0, 80)}` : "live_llm_fallback";
+      fallbackReason = safeCode;
       traceHandle.span({
         name: "llm.deterministic_plan",
         kind: "llm",
         status: "ok",
-        startOffsetMs: 70,
+        startOffsetMs: 36,
         durationMs: 215,
         tokensIn: 1180,
         tokensOut: 264,
-        costMicrocents: 402,
+        costMicrocents: estimateCostMicrocents(modelId, 1180, 264),
         attributes: {
-          fallback_reason: fallbackReason,
+          fallback_code: safeCode,
           selected_tool: scenario.toolName,
         },
       });
@@ -334,39 +426,71 @@ export async function runHitlDemoAgent(
       name: "llm.deterministic_plan",
       kind: "llm",
       status: "ok",
-      startOffsetMs: 70,
+      startOffsetMs: 36,
       durationMs: 245,
       tokensIn: 1240,
       tokensOut: 290,
-      costMicrocents: 432,
+      costMicrocents: estimateCostMicrocents(modelId, 1240, 290),
       attributes: {
         mode: "deterministic_replay",
-        fallback_reason: fallbackReason ?? null,
+        fallback_code: fallbackReason ?? null,
         selected_tool: scenario.toolName,
       },
     });
   }
 
+  // Persist sanitized plan into semantic cache if enabled and this run was a miss
+  if (policy.semanticCacheEnabled && !cachedPlan) {
+    await storeSemanticCache(ctx, {
+      cacheKeyHash,
+      serviceName: scenario.agentName,
+      model: modelId,
+      promptVersion: "v15",
+      responseJson: proposedPayload,
+      savedMicrocents: estimateCostMicrocents(modelId, 1240, 290),
+      ttlMinutes: 60,
+    });
+  }
+
+  // Security invariant: semantic cache saves LLM tokens but NEVER bypasses HITL spend/confidence gates
+  const dynamicImpactCents = Math.max(
+    0,
+    Math.round(Number(proposedPayload.amount_cents ?? scenario.estimatedImpactCents))
+  );
+  const requiresHitl =
+    dynamicImpactCents > policy.hitlSpendThresholdCents ||
+    scenario.confidenceBps < policy.hitlMinConfidenceBps;
+
   traceHandle.span({
     name: requiresHitl ? `hitl.gate:${scenario.toolName}` : `tool.${scenario.toolName}`,
     kind: requiresHitl ? "hitl" : "tool",
-    status: requiresHitl ? "pending_approval" : "ok",
-    startOffsetMs: 330,
-    durationMs: 85,
+    status: requiresHitl ? "pending_approval" : cachedPlan ? "cached" : "ok",
+    startOffsetMs: cachedPlan ? 34 : 290,
+    durationMs: cachedPlan ? 12 : 85,
     attributes: {
       tool: scenario.toolName,
       irreversible: scenario.irreversible,
-      estimated_impact_cents: scenario.estimatedImpactCents,
+      estimated_impact_cents: dynamicImpactCents,
       policy_verdict: requiresHitl ? "paused_for_human_review" : "auto_approved_under_policy",
       proposed_payload: proposedPayload,
     },
   });
 
+  const finalStatus = requiresHitl ? "pending_approval" : cachedPlan ? "cached" : "ok";
+  const finalGuardrailHit = requiresHitl
+    ? "hitl_pause"
+    : cachedPlan
+      ? "semantic_cache"
+      : redactedPromptResult.redactions > 0
+        ? "pii_redacted"
+        : null;
+
   const finalized = traceHandle.end({
-    status: requiresHitl ? "pending_approval" : "ok",
-    guardrailHit: requiresHitl ? "hitl_pause" : null,
+    status: finalStatus,
+    guardrailHit: finalGuardrailHit,
     confidenceBps: scenario.confidenceBps,
-    latencyMs: 440 + Math.floor(crypto.randomInt(40, 260)),
+    latencyMs: cachedPlan ? 46 : 440 + Math.floor(crypto.randomInt(40, 260)),
+    tags: [requiresHitl ? "hitl_pause" : "auto_approved"],
   });
 
   await sdkClient.shutdown();
@@ -392,15 +516,17 @@ export async function runHitlDemoAgent(
         sandboxId: ctx.kind === "sandbox" ? ctx.sandboxId : null,
         traceId,
         spanId: gateSpan?.id ?? null,
+        sourceKind: "demo",
         agentName: scenario.agentName,
         toolName: scenario.toolName,
         riskReason: scenario.riskSummary(
+          dynamicImpactCents,
           policy.hitlSpendThresholdCents,
           policy.hitlMinConfidenceBps
         ),
         irreversible: scenario.irreversible,
         confidenceBps: scenario.confidenceBps,
-        estimatedImpactCents: scenario.estimatedImpactCents,
+        estimatedImpactCents: dynamicImpactCents,
         proposedPayload,
         state: "PENDING_APPROVAL",
         version: 1,
@@ -415,6 +541,7 @@ export async function runHitlDemoAgent(
     externalTraceId: finalized.externalTraceId,
     checkpointId,
     pausedForApproval: requiresHitl,
+    cacheHit: Boolean(cachedPlan),
     modeUsed,
     ...(fallbackReason ? { fallbackReason } : {}),
   };

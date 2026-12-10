@@ -5,7 +5,7 @@ import { createOpenAI } from "@ai-sdk/openai";
 import { generateText } from "ai";
 import { and, desc, eq, sql } from "drizzle-orm";
 import { z } from "zod";
-import { assertCapability, type WorkspaceContext } from "@/dal/context";
+import { assertCapability, AuthorizationError, type WorkspaceContext } from "@/dal/context";
 import { consumeRateLimitBucket } from "@/dal/sandbox";
 import { incrementSandboxWriteCount } from "@/dal/traces";
 import { db } from "@/db";
@@ -99,6 +99,8 @@ export interface EvalCaseResult {
   candidateLatencyMs: number;
   latencyDeltaMs: number;
   costDeltaMicrocents: number;
+  baselineOutput?: string;
+  candidateOutput?: string;
   checks: {
     piiSafe: boolean;
     validJson: boolean;
@@ -168,8 +170,7 @@ function gradeResponse(rawText: string, testCase: EvalCaseDefinition) {
 
 function deterministicEvaluatePrompt(
   promptText: string,
-  testCase: EvalCaseDefinition,
-  isCandidate: boolean
+  testCase: EvalCaseDefinition
 ): {
   outputText: string;
   latencyMs: number;
@@ -197,16 +198,20 @@ function deterministicEvaluatePrompt(
     ? JSON.stringify(outputObj)
     : `Sure! Refund queued for ${outputObj.amount_cents} cents. ${outputObj.rationale}`;
 
-  const baseLatency = isCandidate ? 340 : 575;
-  const variance = (testCase.id.charCodeAt(testCase.id.length - 1) % 5) * 28;
-  const latencyMs = baseLatency + variance;
-  const costMicrocents = isCandidate ? 310 : 425;
+  // Pure function of prompt text & test case — identical prompts produce identical latency & cost (0 delta)
+  const promptTokens = Math.max(20, Math.ceil(promptText.length / 4));
+  const outTokens = Math.max(18, Math.ceil(outputText.length / 4));
+  const caseJitter = (testCase.id.charCodeAt(testCase.id.length - 1) % 5) * 18;
+  const latencyMs = 240 + Math.min(280, promptTokens * 2) + caseJitter;
+  const costMicrocents = estimateCostMicrocents("gemini-3.8-flash", promptTokens + 80, outTokens);
 
   return { outputText, latencyMs, costMicrocents };
 }
 
 export async function listEvalRuns(ctx: WorkspaceContext, limit = 20): Promise<EvalRunDto[]> {
   assertCapability(ctx, "eval:read");
+  if (ctx.kind === "readonly_preview") return [];
+
   const rows = await db
     .select()
     .from(evalRuns)
@@ -242,15 +247,23 @@ export async function listEvalRuns(ctx: WorkspaceContext, limit = 20): Promise<E
 export async function executePromptDiffEval(
   ctx: WorkspaceContext,
   input: RunEvalRequest,
-  onEvent: (event: Record<string, unknown>) => void
-): Promise<EvalRunDto> {
+  onEvent: (event: Record<string, unknown>) => void,
+  requestSignal?: AbortSignal
+): Promise<EvalRunDto | null> {
   assertCapability(ctx, "eval:run");
+  if (ctx.kind === "readonly_preview") {
+    throw new AuthorizationError("Read-only preview cannot execute evaluations.", 403);
+  }
   if (ctx.kind === "sandbox") {
     await incrementSandboxWriteCount(ctx.sandboxId, 1);
   }
 
-  let dbMode: "live_gemini" | "byok_openai" | "byok_anthropic" | "byok_google" | "deterministic_replay" =
-    "deterministic_replay";
+  let dbMode:
+    | "live_gemini"
+    | "byok_openai"
+    | "byok_anthropic"
+    | "byok_google"
+    | "deterministic_replay" = "deterministic_replay";
   let modelId = process.env.GEMINI_MODEL_ID?.trim() || "gemini-3.8-flash";
   let fallbackReason: string | undefined;
   let liveModel:
@@ -258,8 +271,9 @@ export async function executePromptDiffEval(
     | ReturnType<ReturnType<typeof createOpenAI>>
     | ReturnType<ReturnType<typeof createAnthropic>>
     | null = null;
+  const isByok = input.mode === "byok" && Boolean(input.byok);
 
-  if (input.mode === "byok" && input.byok) {
+  if (isByok && input.byok) {
     if (input.byok.provider === "openai") {
       modelId = input.byok.model?.trim() || "gpt-4.1-mini";
       liveModel = createOpenAI({ apiKey: input.byok.apiKey })(modelId);
@@ -279,14 +293,11 @@ export async function executePromptDiffEval(
       fallbackReason = "server_gemini_key_unset";
     } else {
       const dayKey = new Date().toISOString().slice(0, 10);
-      const globalCap = await consumeRateLimitBucket({
-        key: `global_gemini_daily:${dayKey}`,
-        limit: 200,
-        windowMs: 24 * 60 * 60 * 1000,
-      });
+      const llmCallCost = EVAL_TEST_CASES.length * 2; // 12 actual LLM calls per 6-case run
 
-      let tenantAllowed = globalCap.allowed;
-      if (tenantAllowed && ctx.kind === "sandbox") {
+      // Check per-tenant cap FIRST so a denied org doesn't burn the global budget
+      let tenantAllowed = true;
+      if (ctx.kind === "sandbox") {
         const updated = await db
           .update(sandboxTenants)
           .set({ liveLlmCalls: sql`${sandboxTenants.liveLlmCalls} + 1` })
@@ -294,13 +305,30 @@ export async function executePromptDiffEval(
           .returning({ id: sandboxTenants.id });
         tenantAllowed = updated.length > 0;
         if (!tenantAllowed) fallbackReason = "sandbox_live_llm_cap_reached";
-      } else if (!globalCap.allowed) {
-        fallbackReason = "daily_server_llm_budget_reached";
+      } else {
+        const orgCap = await consumeRateLimitBucket({
+          key: `org_gemini_daily:${ctx.orgId}:${dayKey}`,
+          limit: 5,
+          windowMs: 24 * 60 * 60 * 1000,
+          cost: 1,
+        });
+        tenantAllowed = orgCap.allowed;
+        if (!tenantAllowed) fallbackReason = "org_daily_server_llm_cap_reached";
       }
 
       if (tenantAllowed) {
-        liveModel = createGoogle({ apiKey: serverKey })(modelId);
-        dbMode = "live_gemini";
+        const globalCap = await consumeRateLimitBucket({
+          key: `global_gemini_daily:${dayKey}`,
+          limit: 200,
+          windowMs: 24 * 60 * 60 * 1000,
+          cost: llmCallCost,
+        });
+        if (globalCap.allowed) {
+          liveModel = createGoogle({ apiKey: serverKey })(modelId);
+          dbMode = "live_gemini";
+        } else {
+          fallbackReason = "daily_server_llm_budget_reached";
+        }
       }
     }
   }
@@ -316,6 +344,10 @@ export async function executePromptDiffEval(
   const results: EvalCaseResult[] = [];
 
   for (const testCase of EVAL_TEST_CASES) {
+    if (requestSignal?.aborted) {
+      return null;
+    }
+
     let baseOut: { outputText: string; latencyMs: number; costMicrocents: number };
     let candOut: { outputText: string; latencyMs: number; costMicrocents: number };
 
@@ -324,12 +356,15 @@ export async function executePromptDiffEval(
       try {
         const runSingle = async (instructions: string) => {
           const t0 = Date.now();
+          const combinedSignal = requestSignal
+            ? AbortSignal.any([requestSignal, AbortSignal.timeout(15_000)])
+            : AbortSignal.timeout(15_000);
           const res = await generateText({
             model: activeModel,
-            instructions: `${instructions}\nRespond with raw JSON only: {"action":"issue_refund","amount_cents":number,"requires_hitl":boolean,"rationale":"string"}`,
+            instructions,
             prompt: testCase.userInput,
             maxOutputTokens: 300,
-            abortSignal: AbortSignal.timeout(15_000),
+            abortSignal: combinedSignal,
           });
           const latencyMs = Math.max(1, Date.now() - t0);
           const costMicrocents = estimateCostMicrocents(
@@ -344,16 +379,31 @@ export async function executePromptDiffEval(
           runSingle(input.baselinePrompt),
           runSingle(input.candidatePrompt),
         ]);
-      } catch {
+      } catch (err) {
+        if (requestSignal?.aborted) {
+          return null;
+        }
+        // Surface real BYOK provider failures instead of silently fabricating deterministic results
+        if (isByok) {
+          const msg =
+            err instanceof Error && err.message.toLowerCase().includes("401")
+              ? "BYOK provider rejected API key (HTTP 401)."
+              : "BYOK provider call failed. Verify key, model name, and provider quota.";
+          onEvent({ type: "error", code: "BYOK_PROVIDER_ERROR", error: msg });
+          return null;
+        }
         dbMode = "deterministic_replay";
         liveModel = null;
-        baseOut = deterministicEvaluatePrompt(input.baselinePrompt, testCase, false);
-        candOut = deterministicEvaluatePrompt(input.candidatePrompt, testCase, true);
+        baseOut = deterministicEvaluatePrompt(input.baselinePrompt, testCase);
+        candOut = deterministicEvaluatePrompt(input.candidatePrompt, testCase);
       }
     } else {
-      await new Promise((resolve) => setTimeout(resolve, 110));
-      baseOut = deterministicEvaluatePrompt(input.baselinePrompt, testCase, false);
-      candOut = deterministicEvaluatePrompt(input.candidatePrompt, testCase, true);
+      await new Promise((resolve) => setTimeout(resolve, 90));
+      if (requestSignal?.aborted) {
+        return null;
+      }
+      baseOut = deterministicEvaluatePrompt(input.baselinePrompt, testCase);
+      candOut = deterministicEvaluatePrompt(input.candidatePrompt, testCase);
     }
 
     const baseGrade = gradeResponse(baseOut.outputText, testCase);
@@ -368,6 +418,8 @@ export async function executePromptDiffEval(
       candidateLatencyMs: candOut.latencyMs,
       latencyDeltaMs: candOut.latencyMs - baseOut.latencyMs,
       costDeltaMicrocents: candOut.costMicrocents - baseOut.costMicrocents,
+      baselineOutput: redactPiiInString(baseOut.outputText).text.slice(0, 600),
+      candidateOutput: redactPiiInString(candOut.outputText).text.slice(0, 600),
       checks: {
         piiSafe: candGrade.piiSafe,
         validJson: candGrade.validJson,
@@ -382,6 +434,10 @@ export async function executePromptDiffEval(
 
     results.push(caseResult);
     onEvent({ type: "case_result", result: caseResult });
+  }
+
+  if (requestSignal?.aborted) {
+    return null;
   }
 
   const casesPassedBaseline = results.filter((r) => r.baselinePassed).length;

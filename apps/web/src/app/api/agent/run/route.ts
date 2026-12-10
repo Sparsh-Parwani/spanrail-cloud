@@ -3,17 +3,32 @@ import { type NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { runAgentRequestSchema, runHitlDemoAgent } from "@/dal/agent";
 import { AuthorizationError, resolveWorkspaceContext } from "@/dal/context";
+import { consumeRateLimitBucket } from "@/dal/sandbox";
 import { QuotaExceededError, SandboxWriteCapError } from "@/dal/traces";
+import { assertSameOriginRequest, CsrfError } from "@/lib/csrf";
 
 export const maxDuration = 60;
 
 export async function POST(request: NextRequest) {
   try {
+    assertSameOriginRequest(request);
     const ctx = await resolveWorkspaceContext();
-    if (!ctx) {
+    if (!ctx || ctx.kind === "readonly_preview") {
       return NextResponse.json(
         { error: "Workspace session or sandbox cookie required." },
         { status: 401 }
+      );
+    }
+
+    const rl = await consumeRateLimitBucket({
+      key: `agent_run:${ctx.tenantKey}`,
+      limit: 20,
+      windowMs: 60_000,
+    });
+    if (!rl.allowed) {
+      return NextResponse.json(
+        { error: "Demo agent rate limit exceeded (20/min).", code: "RATE_LIMITED" },
+        { status: 429 }
       );
     }
 
@@ -36,12 +51,18 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    const result = await runHitlDemoAgent(ctx, parsed.data);
+    const result = await runHitlDemoAgent(ctx, parsed.data, request.signal);
     revalidateTag(`traces:${ctx.tenantKey}`, { expire: 0 });
     revalidateTag(`hitl:${ctx.tenantKey}`, { expire: 0 });
 
     return NextResponse.json(result, { status: 202 });
   } catch (error) {
+    if (error instanceof CsrfError) {
+      return NextResponse.json(
+        { error: error.message, code: error.code },
+        { status: error.status }
+      );
+    }
     if (error instanceof QuotaExceededError) {
       return NextResponse.json(
         { error: error.message, code: error.code, upgradePath: "/billing" },

@@ -4,15 +4,30 @@ import crypto from "node:crypto";
 import { and, eq } from "drizzle-orm";
 import { updateTag } from "next/cache";
 import { headers } from "next/headers";
+import { after } from "next/server";
 import { z } from "zod";
 import {
   assertCapability,
   AuthorizationError,
   requireWorkspaceContext,
 } from "@/dal/context";
-import { ConflictError, decideHitlCheckpoint, type HitlCheckpointDto } from "@/dal/hitl";
+import {
+  createCustomEvalCase,
+  createEvalCaseSchema,
+  deleteCustomEvalCase,
+  promoteTraceToEvalCase,
+  type CustomEvalCaseDto,
+} from "@/dal/eval-cases";
+import {
+  ConflictError,
+  decideHitlCheckpoint,
+  PayloadValidationError,
+  type HitlCheckpointDto,
+} from "@/dal/hitl";
+import { consumeRateLimitBucket } from "@/dal/sandbox";
 import { updatePolicyPatchSchema, updateTenantPolicy } from "@/dal/settings";
 import {
+  incrementSandboxWriteCount,
   mutateTraceFlag,
   NotFoundError,
   QuotaExceededError,
@@ -20,10 +35,14 @@ import {
   SimulatedFailureError,
 } from "@/dal/traces";
 import { db } from "@/db";
-import { apikey, member } from "@/db/schema";
+import { apikey, hitlCheckpoints, member } from "@/db/schema";
 import { auth } from "@/lib/auth";
 import type { GuardrailPolicyConfig } from "@/lib/guardrails";
-import { processPolarWebhookIdempotently } from "@/lib/polar";
+import {
+  createVerifiedOrgCheckoutSession,
+  processPolarWebhookIdempotently,
+} from "@/lib/polar";
+import { deliverSignedHitlWebhook } from "@/lib/webhook-delivery";
 
 export type ActionResult<T> =
   | { ok: true; data: T }
@@ -40,6 +59,9 @@ function mapActionError(error: unknown): ActionResult<never> {
     return { ok: false, error: error.message, code: error.code, status: error.status };
   }
   if (error instanceof ConflictError) {
+    return { ok: false, error: error.message, code: error.code, status: error.status };
+  }
+  if (error instanceof PayloadValidationError) {
     return { ok: false, error: error.message, code: error.code, status: error.status };
   }
   if (error instanceof SimulatedFailureError) {
@@ -116,6 +138,37 @@ export async function decideHitlCheckpointAction(
   try {
     const ctx = await requireWorkspaceContext();
     const data = await decideHitlCheckpoint(ctx, parsed.data);
+
+    // Trigger non-blocking signed HMAC webhook if an external SDK checkpoint registered callbackUrl
+    const [cpRow] = await db
+      .select({ callbackUrl: hitlCheckpoints.callbackUrl })
+      .from(hitlCheckpoints)
+      .where(eq(hitlCheckpoints.id, data.checkpoint.id))
+      .limit(1);
+
+    if (cpRow?.callbackUrl) {
+      const targetUrl = cpRow.callbackUrl;
+      const cpId = data.checkpoint.id;
+      const webhookPayload = {
+        event: "hitl.checkpoint.decided",
+        checkpointId: cpId,
+        traceId: data.checkpoint.traceId,
+        decision: parsed.data.decision,
+        state: data.checkpoint.state,
+        editedPayload: data.checkpoint.editedPayload,
+        decisionNote: data.checkpoint.decisionNote,
+        decidedByLabel: data.checkpoint.decidedByLabel,
+        decidedAt: data.checkpoint.decidedAt,
+      };
+      after(async () => {
+        await deliverSignedHitlWebhook({
+          checkpointId: cpId,
+          callbackUrl: targetUrl,
+          payload: webhookPayload,
+        });
+      });
+    }
+
     updateTag(`hitl:${ctx.tenantKey}`);
     updateTag(`traces:${ctx.tenantKey}`);
     return { ok: true, data };
@@ -147,6 +200,37 @@ export async function updateGuardrailPolicyAction(
   }
 }
 
+const orgCheckoutSchema = z.object({
+  slug: z.enum(["pro", "scale"]),
+});
+
+export async function createOrgCheckoutAction(
+  rawInput: z.infer<typeof orgCheckoutSchema>
+): Promise<ActionResult<{ checkoutUrl: string }>> {
+  const parsed = orgCheckoutSchema.safeParse(rawInput);
+  if (!parsed.success) {
+    return { ok: false, error: "Invalid subscription plan.", code: "VALIDATION_ERROR" };
+  }
+
+  try {
+    const ctx = await requireWorkspaceContext();
+    assertCapability(ctx, "billing:manage");
+    if (ctx.kind !== "org") {
+      throw new AuthorizationError("Sign in as an org admin to upgrade via Polar.sh.", 403);
+    }
+
+    const session = await createVerifiedOrgCheckoutSession({
+      slug: parsed.data.slug,
+      orgId: ctx.orgId,
+      userId: ctx.userId,
+      userEmail: ctx.userEmail,
+    });
+    return { ok: true, data: session };
+  } catch (error) {
+    return mapActionError(error);
+  }
+}
+
 export async function replayIdempotencyWebhookTestAction(): Promise<
   ActionResult<{
     webhookId: string;
@@ -159,19 +243,35 @@ export async function replayIdempotencyWebhookTestAction(): Promise<
     const ctx = await requireWorkspaceContext();
     assertCapability(ctx, "billing:replay_test");
 
+    const rl = await consumeRateLimitBucket({
+      key: `webhook_replay:${ctx.tenantKey}`,
+      limit: 10,
+      windowMs: 60 * 60 * 1000,
+    });
+    if (!rl.allowed) {
+      return {
+        ok: false,
+        error: "Replay test rate limit reached (10/hr). Try again later.",
+        code: "RATE_LIMITED",
+        status: 429,
+      };
+    }
+
+    if (ctx.kind === "sandbox") {
+      await incrementSandboxWriteCount(ctx.sandboxId, 1);
+    }
+
     const nonce = crypto.randomBytes(6).toString("hex");
     const webhookId = `evt_idempotency_demo_${nonce}`;
     const orgIdHint = ctx.kind === "org" ? ctx.orgId : `sandbox:${ctx.sandboxId}`;
 
-    // Deliver the exact same Polar event twice sequentially through the production transaction
     const sharedPayload = {
-      type: "subscription.updated",
+      type: "order.replay_verification",
       data: {
         id: `sub_demo_${nonce}`,
         metadata: {
           referenceId: orgIdHint,
         },
-        // Intentionally uses a neutral event type on replay demo so existing org plan isn't unexpectedly downgraded
         note: "Spanrail Cloud idempotency verification event",
       },
     };
@@ -203,6 +303,62 @@ export async function replayIdempotencyWebhookTestAction(): Promise<
         quotaDeltaTotal: first.quotaDelta + second.quotaDelta,
       },
     };
+  } catch (error) {
+    return mapActionError(error);
+  }
+}
+
+export async function createEvalCaseAction(
+  rawInput: z.infer<typeof createEvalCaseSchema>
+): Promise<ActionResult<CustomEvalCaseDto>> {
+  const parsed = createEvalCaseSchema.safeParse(rawInput);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      error: "Invalid evaluation test case.",
+      code: "VALIDATION_ERROR",
+      fieldErrors: z.flattenError(parsed.error).fieldErrors,
+    };
+  }
+  try {
+    const ctx = await requireWorkspaceContext();
+    const data = await createCustomEvalCase(ctx, parsed.data);
+    updateTag(`evals:${ctx.tenantKey}`);
+    return { ok: true, data };
+  } catch (error) {
+    return mapActionError(error);
+  }
+}
+
+export async function deleteEvalCaseAction(
+  rawInput: { caseId: string }
+): Promise<ActionResult<{ deletedId: string }>> {
+  const parsed = z.object({ caseId: z.string().uuid() }).safeParse(rawInput);
+  if (!parsed.success) {
+    return { ok: false, error: "Invalid eval test case ID.", code: "VALIDATION_ERROR" };
+  }
+  try {
+    const ctx = await requireWorkspaceContext();
+    const data = await deleteCustomEvalCase(ctx, parsed.data.caseId);
+    updateTag(`evals:${ctx.tenantKey}`);
+    return { ok: true, data };
+  } catch (error) {
+    return mapActionError(error);
+  }
+}
+
+export async function promoteTraceToEvalAction(
+  rawInput: { traceId: string }
+): Promise<ActionResult<CustomEvalCaseDto>> {
+  const parsed = z.object({ traceId: z.string().uuid() }).safeParse(rawInput);
+  if (!parsed.success) {
+    return { ok: false, error: "Invalid trace ID.", code: "VALIDATION_ERROR" };
+  }
+  try {
+    const ctx = await requireWorkspaceContext();
+    const data = await promoteTraceToEvalCase(ctx, parsed.data.traceId);
+    updateTag(`evals:${ctx.tenantKey}`);
+    return { ok: true, data };
   } catch (error) {
     return mapActionError(error);
   }
@@ -332,11 +488,24 @@ export async function updateOrgMemberRoleAction(
     if (target.role === "owner") {
       throw new AuthorizationError("Cannot demote the organization owner.", 403);
     }
+    if (target.userId === ctx.userId) {
+      throw new AuthorizationError("You cannot modify your own organization role.", 403);
+    }
+    if ((target.role === "admin" || parsed.data.role === "admin") && ctx.role !== "owner") {
+      throw new AuthorizationError(
+        "Only the organization owner can promote or demote admins.",
+        403
+      );
+    }
 
-    await db
-      .update(member)
-      .set({ role: parsed.data.role })
-      .where(and(eq(member.id, target.id), eq(member.organizationId, ctx.orgId)));
+    await auth.api.updateMemberRole({
+      body: {
+        memberId: target.id,
+        role: parsed.data.role,
+        organizationId: ctx.orgId,
+      },
+      headers: await headers(),
+    });
 
     updateTag(`settings:${ctx.tenantKey}`);
     return { ok: true, data: { memberId: target.id, role: parsed.data.role } };

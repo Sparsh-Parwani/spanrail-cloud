@@ -55,7 +55,7 @@ type ModelSpec = {
 };
 
 const MODELS: readonly ModelSpec[] = [
-  { provider: "google", model: "gemini-3.8-flash", inRateMicrocentsPer1k: 180, outRateMicrocentsPer1k: 720, baseLatencyMs: 420 },
+  { provider: "google", model: "gemini-3.8-flash", inRateMicrocentsPer1k: 750, outRateMicrocentsPer1k: 3750, baseLatencyMs: 420 },
   { provider: "google", model: "gemini-2.5-pro", inRateMicrocentsPer1k: 1250, outRateMicrocentsPer1k: 5000, baseLatencyMs: 1180 },
   { provider: "openai", model: "gpt-4.1-mini", inRateMicrocentsPer1k: 400, outRateMicrocentsPer1k: 1600, baseLatencyMs: 610 },
   { provider: "openai", model: "gpt-4.1", inRateMicrocentsPer1k: 2000, outRateMicrocentsPer1k: 8000, baseLatencyMs: 1340 },
@@ -309,9 +309,12 @@ async function seedFixturePartition() {
               guardrailHit === "pii_redacted"
                 ? {
                     policy: "pii_redaction_v2",
-                    redactions: 2,
-                    before_preview: "Customer email billing@acme-example.test card 4242-****-4242",
-                    after_preview: "Customer email [REDACTED_PII:EMAIL] card [REDACTED_PII:CARD]",
+                    sanitized_preview: "Customer email [REDACTED_PII:EMAIL] card [REDACTED_PII:CARD]",
+                    _pii_receipt: {
+                      total_redactions: 2,
+                      redacted_fields: ["prompt_excerpt"],
+                      detectors: { email: 1, card: 1 },
+                    },
                   }
                 : guardrailHit === "semantic_cache"
                   ? {

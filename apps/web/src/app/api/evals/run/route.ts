@@ -3,20 +3,35 @@ import { type NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { assertCapability, AuthorizationError, resolveWorkspaceContext } from "@/dal/context";
 import { executePromptDiffEval, runEvalRequestSchema } from "@/dal/evals";
+import { consumeRateLimitBucket } from "@/dal/sandbox";
 import { SandboxWriteCapError } from "@/dal/traces";
+import { assertSameOriginRequest, CsrfError } from "@/lib/csrf";
 
 export const maxDuration = 60;
 
 export async function POST(request: NextRequest) {
   let ctx;
   try {
+    assertSameOriginRequest(request);
     ctx = await resolveWorkspaceContext();
-    if (!ctx) {
+    if (!ctx || ctx.kind === "readonly_preview") {
       return NextResponse.json({ error: "Workspace context required." }, { status: 401 });
     }
     assertCapability(ctx, "eval:run");
+
+    const rl = await consumeRateLimitBucket({
+      key: `eval_run:${ctx.tenantKey}`,
+      limit: 10,
+      windowMs: 60_000,
+    });
+    if (!rl.allowed) {
+      return NextResponse.json(
+        { error: "Evaluation rate limit exceeded (10/min).", code: "RATE_LIMITED" },
+        { status: 429 }
+      );
+    }
   } catch (error) {
-    if (error instanceof AuthorizationError) {
+    if (error instanceof CsrfError || error instanceof AuthorizationError) {
       return NextResponse.json(
         { error: error.message, code: error.code },
         { status: error.status }
@@ -45,18 +60,40 @@ export async function POST(request: NextRequest) {
 
   const activeCtx = ctx;
   const input = parsed.data;
+  const abortSignal = request.signal;
   const encoder = new TextEncoder();
 
   const stream = new ReadableStream<Uint8Array>({
     async start(controller) {
+      let closed = false;
+      const safeClose = () => {
+        if (closed) return;
+        closed = true;
+        try {
+          controller.close();
+        } catch {
+          // Ignore double-close
+        }
+      };
+
+      abortSignal.addEventListener("abort", safeClose, { once: true });
+
       const emit = (payload: Record<string, unknown>) => {
-        controller.enqueue(encoder.encode(`${JSON.stringify(payload)}\n`));
+        if (closed || abortSignal.aborted) return;
+        try {
+          controller.enqueue(encoder.encode(`${JSON.stringify(payload)}\n`));
+        } catch {
+          closed = true;
+        }
       };
 
       try {
-        await executePromptDiffEval(activeCtx, input, emit);
-        revalidateTag(`evals:${activeCtx.tenantKey}`, { expire: 0 });
+        const saved = await executePromptDiffEval(activeCtx, input, emit, abortSignal);
+        if (saved && !abortSignal.aborted) {
+          revalidateTag(`evals:${activeCtx.tenantKey}`, { expire: 0 });
+        }
       } catch (error) {
+        if (abortSignal.aborted) return;
         if (error instanceof SandboxWriteCapError || error instanceof AuthorizationError) {
           emit({ type: "error", code: error.code, error: error.message });
         } else {
@@ -64,7 +101,7 @@ export async function POST(request: NextRequest) {
           emit({ type: "error", error: "Evaluation run failed unexpectedly." });
         }
       } finally {
-        controller.close();
+        safeClose();
       }
     },
   });
