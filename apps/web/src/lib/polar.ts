@@ -65,10 +65,6 @@ export function getProductIdForPlan(slug: "pro" | "scale"): string | null {
   return raw;
 }
 
-/**
- * Server-verified Polar Checkout Session creation (closes client reference_id takeover).
- * Must ONLY be called after assertCapability(ctx, "billing:manage").
- */
 export async function createVerifiedOrgCheckoutSession(params: {
   slug: "pro" | "scale";
   orgId: string;
@@ -134,9 +130,6 @@ export async function ingestPolarTraceEvent(params: {
   }
 }
 
-/**
- * Strictly maps configured Polar product IDs only — NEVER defaults unrecognized IDs to "pro".
- */
 export function mapProductIdToPlan(productId: string | null | undefined): PlanSlug | null {
   if (!productId || productId.trim().length === 0) return null;
   const scaleId = process.env.POLAR_SCALE_PRODUCT_ID?.trim();
@@ -172,7 +165,9 @@ function asRecord(value: unknown): Record<string, unknown> | null {
 function pickString(obj: Record<string, unknown> | null, key: string): string | null {
   if (!obj) return null;
   const val = obj[key];
-  return typeof val === "string" && val.length > 0 ? val : null;
+  if (typeof val === "string" && val.length > 0) return val;
+  if (val instanceof Date) return val.toISOString();
+  return null;
 }
 
 function parseOptionalDate(raw: string | null): Date | null {
@@ -186,8 +181,11 @@ export function deriveWebhookIdFromPayload(eventType: string, data: unknown): st
   const entityId = pickString(rec, "id") ?? "unknown";
   const modifiedAt =
     pickString(rec, "modified_at") ??
+    pickString(rec, "modifiedAt") ??
     pickString(rec, "updated_at") ??
+    pickString(rec, "updatedAt") ??
     pickString(rec, "created_at") ??
+    pickString(rec, "createdAt") ??
     crypto
       .createHash("sha256")
       .update(JSON.stringify(data ?? {}))
@@ -197,13 +195,7 @@ export function deriveWebhookIdFromPayload(eventType: string, data: unknown): st
 }
 
 /**
- * Single transactional webhook processor shared by live Polar webhooks and the Idempotency Replay Test.
- * Enforces:
- * 1. Atomic Postgres uniqueness on webhook_id (zero duplicate quota mutations)
- * 2. Strict payer-to-org admin/owner authorization check (blocks cross-tenant billing takeover)
- * 3. Strict product_id allowlist (unrecognized product_id -> ignored)
- * 4. Subscription ID match before cancellation/revocation downgrade
- * 5. Automatic traces_used_period reset when a new billing period begins
+ * Supports both snake_case (raw Standard Webhooks JSON) and camelCase (@polar-sh/sdk parsed payloads).
  */
 export async function processPolarWebhookIdempotently(
   input: PolarWebhookProcessInput
@@ -216,6 +208,8 @@ export async function processPolarWebhookIdempotently(
   const dataRec = asRecord(input.payload.data) ?? input.payload;
   const metadataRec = asRecord(dataRec?.metadata);
   const customerRec = asRecord(dataRec?.customer);
+  const productRec = asRecord(dataRec?.product);
+  const subRec = asRecord(dataRec?.subscription);
 
   const resolvedOrgId =
     input.orgIdHint ??
@@ -227,29 +221,37 @@ export async function processPolarWebhookIdempotently(
 
   const productId =
     pickString(dataRec, "product_id") ??
-    pickString(asRecord(dataRec?.product), "id") ??
+    pickString(dataRec, "productId") ??
+    pickString(productRec, "id") ??
     null;
 
   const customerId =
-    pickString(dataRec, "customer_id") ?? pickString(customerRec, "id") ?? null;
+    pickString(dataRec, "customer_id") ??
+    pickString(dataRec, "customerId") ??
+    pickString(customerRec, "id") ??
+    null;
 
   const externalCustomerId =
     pickString(customerRec, "external_id") ??
     pickString(customerRec, "externalId") ??
     pickString(dataRec, "external_customer_id") ??
+    pickString(dataRec, "externalCustomerId") ??
     pickString(metadataRec, "initiatedByUserId") ??
     null;
 
-  const subscriptionId =
-    input.eventType.startsWith("subscription.")
-      ? pickString(dataRec, "id")
-      : pickString(dataRec, "subscription_id");
+  const subscriptionId = input.eventType.startsWith("subscription.")
+    ? pickString(dataRec, "id")
+    : (pickString(dataRec, "subscription_id") ??
+      pickString(dataRec, "subscriptionId") ??
+      pickString(subRec, "id"));
 
   const payloadPeriodStart = parseOptionalDate(
-    pickString(dataRec, "current_period_start")
+    pickString(dataRec, "current_period_start") ??
+      pickString(dataRec, "currentPeriodStart")
   );
   const payloadPeriodEnd = parseOptionalDate(
-    pickString(dataRec, "current_period_end")
+    pickString(dataRec, "current_period_end") ??
+      pickString(dataRec, "currentPeriodEnd")
   );
 
   const result = await db.transaction(async (tx): Promise<PolarWebhookProcessResult> => {
@@ -276,7 +278,6 @@ export async function processPolarWebhookIdempotently(
       };
     }
 
-    // Dedicated idempotency verification audit event (honestly saved as "processed" with 0 quota mutation)
     if (input.eventType === "order.replay_verification") {
       return {
         outcome: "processed",
@@ -320,7 +321,6 @@ export async function processPolarWebhookIdempotently(
       .where(eq(orgBillingMeters.orgId, resolvedOrgId))
       .limit(1);
 
-    // Verify payer owns/admins resolvedOrgId OR matches existing org Polar customer ID
     const matchesExistingCustomer = Boolean(
       customerId &&
         existingMeter?.polarCustomerId &&

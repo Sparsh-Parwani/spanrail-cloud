@@ -1,15 +1,15 @@
 import "server-only";
 import crypto from "node:crypto";
-import { and, desc, eq, gt, or, sql } from "drizzle-orm";
+import { and, eq, gt, or, sql } from "drizzle-orm";
 import { assertCapability, AuthorizationError, type WorkspaceContext } from "@/dal/context";
 import {
   getTenantPolicy,
-  incrementSandboxWriteCount,
   maybeTriggerSimulatedFailure,
   NotFoundError,
+  SandboxWriteCapError,
 } from "@/dal/traces";
 import { db } from "@/db";
-import { hitlCheckpoints, spans, traces } from "@/db/schema";
+import { hitlCheckpoints, sandboxTenants, spans, traces } from "@/db/schema";
 import { redactPiiInValue } from "@/lib/guardrails";
 
 const MAX_EDITED_PAYLOAD_BYTES = 16_384;
@@ -100,6 +100,7 @@ export function sanitizeEditedPayload(
   return redactPiiInValue(stripped).sanitized as Record<string, unknown>;
 }
 
+// Strictly allowlists DTO fields — NEVER exposes callbackSecret or internal columns
 function mapCheckpointRow(row: typeof hitlCheckpoints.$inferSelect): HitlCheckpointDto {
   return {
     id: row.id,
@@ -152,7 +153,7 @@ export async function listHitlCheckpoints(
     .where(stateFilter ? and(tenantFilter, stateFilter) : tenantFilter)
     .orderBy(
       sql`CASE WHEN ${hitlCheckpoints.state} = 'PENDING_APPROVAL' THEN 0 ELSE 1 END ASC`,
-      desc(hitlCheckpoints.seq)
+      sql`${hitlCheckpoints.seq} DESC NULLS LAST`
     )
     .limit(limit);
 
@@ -183,7 +184,10 @@ export async function getHitlCheckpointsDelta(
         or(gt(hitlCheckpoints.seq, afterSeq), gt(hitlCheckpoints.updatedAt, sinceDate))
       )
     )
-    .orderBy(desc(hitlCheckpoints.updatedAt), desc(hitlCheckpoints.seq))
+    .orderBy(
+      sql`${hitlCheckpoints.updatedAt} DESC NULLS LAST`,
+      sql`${hitlCheckpoints.seq} DESC NULLS LAST`
+    )
     .limit(50);
 
   return rows.map(mapCheckpointRow);
@@ -198,7 +202,12 @@ export async function decideHitlCheckpoint(
     editedPayload?: Record<string, unknown> | null;
     note?: string | null;
   }
-): Promise<{ checkpoint: HitlCheckpointDto; resumedSpanId: string }> {
+): Promise<{
+  checkpoint: HitlCheckpointDto;
+  resumedSpanId: string;
+  callbackUrl: string | null;
+  callbackSecret: string | null;
+}> {
   assertCapability(ctx, "hitl:decide");
   if (ctx.kind === "readonly_preview") {
     throw new AuthorizationError("Read-only preview cannot decide HITL checkpoints.", 403);
@@ -210,6 +219,11 @@ export async function decideHitlCheckpoint(
       ? eq(hitlCheckpoints.orgId, ctx.orgId)
       : eq(hitlCheckpoints.sandboxId, ctx.sandboxId);
 
+  const traceTenantFilter =
+    ctx.kind === "org"
+      ? eq(traces.orgId, ctx.orgId)
+      : eq(traces.sandboxId, ctx.sandboxId);
+
   const policy = await getTenantPolicy(ctx);
   const safeEditedPayload =
     input.decision === "edit_approve"
@@ -220,8 +234,27 @@ export async function decideHitlCheckpoint(
     ctx.kind === "org" ? `${ctx.userName} (${ctx.role})` : "Sandbox Operator";
   const decidedByUserId = ctx.kind === "org" ? ctx.userId : null;
 
-  // Entire optimistic-lock + span append + trace resume runs atomically in ONE Postgres transaction
   const txOutcome = await db.transaction(async (tx) => {
+    // 1. Atomic sandbox write-count enforcement INSIDE transaction
+    if (ctx.kind === "sandbox") {
+      const sbUpdated = await tx
+        .update(sandboxTenants)
+        .set({
+          writeCount: sql`${sandboxTenants.writeCount} + 1`,
+        })
+        .where(
+          and(
+            eq(sandboxTenants.id, ctx.sandboxId),
+            sql`${sandboxTenants.writeCount} + 1 <= 250`
+          )
+        )
+        .returning({ id: sandboxTenants.id });
+
+      if (sbUpdated.length === 0) {
+        throw new SandboxWriteCapError();
+      }
+    }
+
     const [existing] = await tx
       .select()
       .from(hitlCheckpoints)
@@ -235,6 +268,23 @@ export async function decideHitlCheckpoint(
       throw new ConflictError(
         `Checkpoint already transitioned to ${existing.state} (v${existing.version}).`
       );
+    }
+
+    // 2. Verify associated trace belongs to the SAME tenant and is NOT a shared fixture row
+    const [traceRow] = await tx
+      .select({ id: traces.id, latencyMs: traces.latencyMs, tokensOut: traces.tokensOut })
+      .from(traces)
+      .where(
+        and(
+          eq(traces.id, existing.traceId),
+          eq(traces.isFixtureBase, false),
+          traceTenantFilter
+        )
+      )
+      .limit(1);
+
+    if (!traceRow) {
+      throw new NotFoundError("Associated workspace trace not found or immutable.");
     }
 
     const effectivePayload =
@@ -318,28 +368,22 @@ export async function decideHitlCheckpoint(
       throw new ConflictError("Checkpoint was concurrently modified by another operator.");
     }
 
-    const [traceRow] = await tx
-      .select({ id: traces.id, latencyMs: traces.latencyMs, tokensOut: traces.tokensOut })
-      .from(traces)
-      .where(eq(traces.id, existing.traceId))
-      .limit(1);
-
     const [rootSpan] = await tx
       .select({ id: spans.id })
       .from(spans)
-      .where(and(eq(spans.traceId, existing.traceId), sql`${spans.parentSpanId} IS NULL`))
+      .where(and(eq(spans.traceId, traceRow.id), sql`${spans.parentSpanId} IS NULL`))
       .limit(1);
 
     const resumedSpanId = crypto.randomUUID();
     const synthSpanId = crypto.randomUUID();
-    const baseOffset = Math.max(120, traceRow?.latencyMs ?? 800);
+    const baseOffset = Math.max(120, traceRow.latencyMs);
     const resumeDurationMs = input.decision === "reject" ? 185 : 94;
     const synthDurationMs = 112;
 
     await tx.insert(spans).values([
       {
         id: resumedSpanId,
-        traceId: existing.traceId,
+        traceId: traceRow.id,
         parentSpanId: rootSpan?.id ?? null,
         name: resumedSpanName,
         kind: resumedSpanKind,
@@ -358,7 +402,7 @@ export async function decideHitlCheckpoint(
       },
       {
         id: synthSpanId,
-        traceId: existing.traceId,
+        traceId: traceRow.id,
         parentSpanId: rootSpan?.id ?? null,
         name: "llm.resume_synthesis",
         kind: "llm",
@@ -380,19 +424,28 @@ export async function decideHitlCheckpoint(
       .set({
         status: "ok",
         latencyMs: baseOffset + resumeDurationMs + synthDurationMs,
-        tokensOut: (traceRow?.tokensOut ?? 0) + 88,
+        tokensOut: traceRow.tokensOut + 88,
       })
-      .where(and(eq(traces.id, existing.traceId), eq(traces.isFixtureBase, false)));
+      .where(
+        and(
+          eq(traces.id, traceRow.id),
+          eq(traces.isFixtureBase, false),
+          traceTenantFilter
+        )
+      );
 
-    return { updatedCheckpoint, resumedSpanId };
+    return {
+      updatedCheckpoint,
+      resumedSpanId,
+      callbackUrl: existing.callbackUrl ?? null,
+      callbackSecret: existing.callbackSecret ?? null,
+    };
   });
-
-  if (ctx.kind === "sandbox") {
-    await incrementSandboxWriteCount(ctx.sandboxId, 1);
-  }
 
   return {
     checkpoint: mapCheckpointRow(txOutcome.updatedCheckpoint),
     resumedSpanId: txOutcome.resumedSpanId,
+    callbackUrl: txOutcome.callbackUrl,
+    callbackSecret: txOutcome.callbackSecret,
   };
 }

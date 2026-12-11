@@ -1,4 +1,5 @@
 import "server-only";
+import crypto from "node:crypto";
 import { desc, eq, or } from "drizzle-orm";
 import { z } from "zod";
 import { assertCapability, AuthorizationError, type WorkspaceContext } from "@/dal/context";
@@ -19,6 +20,79 @@ import {
 } from "@/db/schema";
 import type { GuardrailPolicyConfig } from "@/lib/guardrails";
 import { PLAN_LIMITS } from "@/lib/polar";
+
+export function generateWebhookSigningSecret(): string {
+  return `whsec_${crypto.randomBytes(24).toString("hex")}`;
+}
+
+export async function ensureTenantWebhookSigningSecret(
+  ctx: WorkspaceContext
+): Promise<string> {
+  if (ctx.kind === "readonly_preview") {
+    return "whsec_preview_readonly_placeholder";
+  }
+
+  const tenantFilter =
+    ctx.kind === "org"
+      ? eq(guardrailPolicies.orgId, ctx.orgId)
+      : eq(guardrailPolicies.sandboxId, ctx.sandboxId);
+
+  const [existing] = await db
+    .select({
+      id: guardrailPolicies.id,
+      webhookSigningSecret: guardrailPolicies.webhookSigningSecret,
+    })
+    .from(guardrailPolicies)
+    .where(tenantFilter)
+    .limit(1);
+
+  if (existing?.webhookSigningSecret && existing.webhookSigningSecret.startsWith("whsec_")) {
+    return existing.webhookSigningSecret;
+  }
+
+  const nextSecret = generateWebhookSigningSecret();
+  if (existing) {
+    await db
+      .update(guardrailPolicies)
+      .set({ webhookSigningSecret: nextSecret, updatedAt: new Date() })
+      .where(eq(guardrailPolicies.id, existing.id));
+  } else {
+    await db
+      .insert(guardrailPolicies)
+      .values({
+        orgId: ctx.kind === "org" ? ctx.orgId : null,
+        sandboxId: ctx.kind === "sandbox" ? ctx.sandboxId : null,
+        webhookSigningSecret: nextSecret,
+      })
+      .onConflictDoNothing();
+  }
+  return nextSecret;
+}
+
+export async function rotateTenantWebhookSigningSecret(
+  ctx: WorkspaceContext
+): Promise<string> {
+  assertCapability(ctx, "policy:update");
+  if (ctx.kind === "readonly_preview") {
+    throw new AuthorizationError("Read-only preview cannot rotate webhook secrets.", 403);
+  }
+  if (ctx.kind === "sandbox") {
+    await incrementSandboxWriteCount(ctx.sandboxId, 1);
+  }
+
+  const nextSecret = generateWebhookSigningSecret();
+  const tenantFilter =
+    ctx.kind === "org"
+      ? eq(guardrailPolicies.orgId, ctx.orgId)
+      : eq(guardrailPolicies.sandboxId, ctx.sandboxId);
+
+  await db
+    .update(guardrailPolicies)
+    .set({ webhookSigningSecret: nextSecret, updatedAt: new Date() })
+    .where(tenantFilter);
+
+  return nextSecret;
+}
 
 export const updatePolicyPatchSchema = z.object({
   semanticCacheEnabled: z.boolean().optional(),
@@ -86,6 +160,7 @@ export async function updateTenantPolicy(
           orgId: ctx.orgId,
           sandboxId: null,
           ...nextValues,
+          webhookSigningSecret: generateWebhookSigningSecret(),
           updatedAt: now,
         })
         .onConflictDoNothing();
@@ -107,6 +182,7 @@ export async function updateTenantPolicy(
           orgId: null,
           sandboxId: ctx.sandboxId,
           ...nextValues,
+          webhookSigningSecret: generateWebhookSigningSecret(),
           updatedAt: now,
         })
         .onConflictDoNothing();
@@ -209,8 +285,11 @@ export async function getBillingSnapshot(ctx: WorkspaceContext) {
 }
 
 export async function listOrgMembersAndKeys(ctx: WorkspaceContext) {
+  const webhookSigningSecret = await ensureTenantWebhookSigningSecret(ctx);
+
   if (ctx.kind !== "org") {
     return {
+      webhookSigningSecret,
       members: [],
       apiKeys: [],
     };
@@ -247,6 +326,7 @@ export async function listOrgMembersAndKeys(ctx: WorkspaceContext) {
   ]);
 
   return {
+    webhookSigningSecret,
     members: memberRows.map((m) => ({
       memberId: m.memberId,
       userId: m.userId,

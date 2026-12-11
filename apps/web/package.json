@@ -17,6 +17,7 @@
                     "db:migrate":  "drizzle-kit migrate",
                     "db:seed":  "tsx src/db/seed.ts",
                     "db:explain":  "tsx src/db/explain.ts",
+                    "db:extensions":  "tsx src/db/ensure-extensions.ts",
                     "test:e2e":  "playwright test"
                 },
     "dependencies":  {

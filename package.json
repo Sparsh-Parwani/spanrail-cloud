@@ -1,20 +1,21 @@
 {
-  "name": "spanrail-cloud-monorepo",
-  "version": "0.1.0",
-  "private": true,
-  "author": "Sparsh Parwani",
-  "engines": {
-    "node": "26.x"
-  },
-  "scripts": {
-    "dev": "pnpm --filter web dev",
-    "build": "pnpm --filter @spanrail/sdk build && pnpm --filter web build",
-    "lint": "pnpm --filter web lint",
-    "typecheck": "pnpm --filter @spanrail/sdk typecheck && pnpm --filter web typecheck",
-    "test": "pnpm --filter @spanrail/sdk test && pnpm --filter web test",
-    "db:generate": "pnpm --filter web db:generate",
-    "db:migrate": "pnpm --filter web db:migrate",
-    "db:seed": "pnpm --filter web db:seed",
-    "db:explain": "pnpm --filter web db:explain"
-  }
+    "name":  "spanrail-cloud-monorepo",
+    "version":  "0.1.0",
+    "private":  true,
+    "author":  "Sparsh Parwani",
+    "engines":  {
+                    "node":  "26.x"
+                },
+    "scripts":  {
+                    "dev":  "pnpm --filter web dev",
+                    "build":  "pnpm --filter @spanrail/sdk build \u0026\u0026 pnpm --filter web build",
+                    "lint":  "pnpm --filter web lint",
+                    "typecheck":  "pnpm --filter @spanrail/sdk typecheck \u0026\u0026 pnpm --filter web typecheck",
+                    "test":  "pnpm --filter @spanrail/sdk test \u0026\u0026 pnpm --filter web test",
+                    "db:generate":  "pnpm --filter web db:generate",
+                    "db:migrate":  "pnpm --filter web db:migrate",
+                    "db:seed":  "pnpm --filter web db:seed",
+                    "db:explain":  "pnpm --filter web db:explain",
+                    "db:extensions":  "pnpm --filter web db:extensions"
+                }
 }

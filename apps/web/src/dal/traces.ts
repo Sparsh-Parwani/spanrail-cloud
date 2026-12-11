@@ -248,6 +248,30 @@ export function sortSpansTopologically<
   return ordered;
 }
 
+/**
+ * Groups topologically sorted spans into depth levels (level 0 = roots, level 1 = children, etc.)
+ * so each depth level can be bulk-inserted in a single SQL INSERT statement.
+ */
+export function groupSpansByTopologicalDepth<
+  T extends { id: string; parentSpanId: string | null }
+>(items: T[]): T[][] {
+  const ordered = sortSpansTopologically(items);
+  const depthById = new Map<string, number>();
+  const levels: T[][] = [];
+
+  for (const item of ordered) {
+    const parentDepth = item.parentSpanId ? depthById.get(item.parentSpanId) : undefined;
+    const depth = parentDepth !== undefined ? parentDepth + 1 : 0;
+    depthById.set(item.id, depth);
+    if (!levels[depth]) {
+      levels[depth] = [];
+    }
+    levels[depth]!.push(item);
+  }
+
+  return levels.filter((lvl) => lvl && lvl.length > 0);
+}
+
 export async function getTenantPolicy(
   target:
     | { kind: "org"; orgId: string }
@@ -512,9 +536,9 @@ export async function ingestTraceBatch(params: {
         };
       });
 
-      const topoOrdered = sortSpansTopologically(mappedRows);
-      for (const row of topoOrdered) {
-        await tx.insert(spans).values(row);
+      const depthLevels = groupSpansByTopologicalDepth(mappedRows);
+      for (const levelRows of depthLevels) {
+        await tx.insert(spans).values(levelRows);
       }
     }
 
@@ -628,6 +652,9 @@ type RawLedgerRow = {
   is_fixture_base: boolean;
 };
 
+/**
+ * Explicitly specifies DESC NULLS LAST to match Drizzle's generated PostgreSQL B-tree index order.
+ */
 function buildOrderBySql(
   alias: "t" | "p",
   sort: "started_at" | "latency_ms" | "cost_microcents",
@@ -635,24 +662,32 @@ function buildOrderBySql(
 ) {
   if (alias === "t") {
     if (sort === "started_at") {
-      return dir === "desc" ? sql`t.started_at DESC, t.id DESC` : sql`t.started_at ASC, t.id ASC`;
+      return dir === "desc"
+        ? sql`t.started_at DESC NULLS LAST, t.id DESC NULLS LAST`
+        : sql`t.started_at ASC, t.id ASC`;
     }
     if (sort === "latency_ms") {
-      return dir === "desc" ? sql`t.latency_ms DESC, t.id DESC` : sql`t.latency_ms ASC, t.id ASC`;
+      return dir === "desc"
+        ? sql`t.latency_ms DESC NULLS LAST, t.id DESC NULLS LAST`
+        : sql`t.latency_ms ASC, t.id ASC`;
     }
     return dir === "desc"
-      ? sql`t.cost_microcents DESC, t.id DESC`
+      ? sql`t.cost_microcents DESC NULLS LAST, t.id DESC NULLS LAST`
       : sql`t.cost_microcents ASC, t.id ASC`;
   }
 
   if (sort === "started_at") {
-    return dir === "desc" ? sql`p.started_at DESC, p.id DESC` : sql`p.started_at ASC, p.id ASC`;
+    return dir === "desc"
+      ? sql`p.started_at DESC NULLS LAST, p.id DESC NULLS LAST`
+      : sql`p.started_at ASC, p.id ASC`;
   }
   if (sort === "latency_ms") {
-    return dir === "desc" ? sql`p.latency_ms DESC, p.id DESC` : sql`p.latency_ms ASC, p.id ASC`;
+    return dir === "desc"
+      ? sql`p.latency_ms DESC NULLS LAST, p.id DESC NULLS LAST`
+      : sql`p.latency_ms ASC, p.id ASC`;
   }
   return dir === "desc"
-    ? sql`p.cost_microcents DESC, p.id DESC`
+    ? sql`p.cost_microcents DESC NULLS LAST, p.id DESC NULLS LAST`
     : sql`p.cost_microcents ASC, p.id ASC`;
 }
 
@@ -727,8 +762,6 @@ export async function queryTracesPage(
   const orderByT = buildOrderBySql("t", params.sort, params.dir);
   const orderByP = buildOrderBySql("p", params.sort, params.dir);
 
-  // Pushed-down zero-Seq-Scan page fetch: each UNION ALL branch stops at LIMIT 101 via Index Scan,
-  // and LEFT JOIN sandbox_trace_overrides only runs on the final <= 101 winning rows.
   const pageQuery =
     ctx.kind === "org"
       ? sql`

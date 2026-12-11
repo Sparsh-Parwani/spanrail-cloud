@@ -181,13 +181,36 @@ test.describe("Spanrail Cloud E2E release gate", () => {
     });
     expect(ssrfRes.status()).toBe(400);
 
-    // Separate sandbox context B cannot read A's private trace (IDOR 404)
+    // External HITL API also blocks bracketed IPv6 loopback SSRF callbackUrl with 400
+    const ipv6SsrfRes = await ctxA.request.post("/api/v1/hitl/checkpoints", {
+      data: {
+        agentName: "refund-agent",
+        toolName: "issue_refund",
+        riskReason: "IPv6 SSRF test",
+        proposedPayload: { amount_cents: 60000 },
+        callbackUrl: "https://[::1]/hook",
+      },
+    });
+    expect(ipv6SsrfRes.status()).toBe(400);
+
+    // Separate sandbox context B cannot read A's private trace OR attach a HITL checkpoint to A's traceId (write IDOR 404)
     const ctxB = await browser.newContext();
     const pageB = await ctxB.newPage();
     await pageB.goto("/");
 
     const idorRead = await ctxB.request.get(`/api/v1/traces/${privateTraceId}/spans`);
     expect(idorRead.status()).toBe(404);
+
+    const idorHitlWrite = await ctxB.request.post("/api/v1/hitl/checkpoints", {
+      data: {
+        traceId: privateTraceId,
+        agentName: "refund-agent",
+        toolName: "issue_refund",
+        riskReason: "Cross-tenant traceId write IDOR attempt",
+        proposedPayload: { amount_cents: 60000 },
+      },
+    });
+    expect(idorHitlWrite.status()).toBe(404);
 
     // Forged Bearer sr_live_* token rejected with 401
     const badKeyRes = await ctxB.request.post("/api/v1/traces", {

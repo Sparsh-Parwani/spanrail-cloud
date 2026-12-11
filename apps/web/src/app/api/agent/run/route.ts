@@ -8,10 +8,27 @@ import { QuotaExceededError, SandboxWriteCapError } from "@/dal/traces";
 import { assertSameOriginRequest, CsrfError } from "@/lib/csrf";
 
 export const maxDuration = 60;
+const MAX_BODY_BYTES = 64 * 1024;
 
 export async function POST(request: NextRequest) {
   try {
     assertSameOriginRequest(request);
+    const contentLength = Number(request.headers.get("content-length") ?? "0");
+    if (contentLength > MAX_BODY_BYTES) {
+      return NextResponse.json(
+        { error: "Request body exceeds 64 KB limit.", code: "PAYLOAD_TOO_LARGE" },
+        { status: 413 }
+      );
+    }
+
+    const rawText = await request.text();
+    if (Buffer.byteLength(rawText, "utf8") > MAX_BODY_BYTES) {
+      return NextResponse.json(
+        { error: "Request body exceeds 64 KB limit.", code: "PAYLOAD_TOO_LARGE" },
+        { status: 413 }
+      );
+    }
+
     const ctx = await resolveWorkspaceContext();
     if (!ctx || ctx.kind === "readonly_preview") {
       return NextResponse.json(
@@ -34,8 +51,7 @@ export async function POST(request: NextRequest) {
 
     let body: unknown = {};
     try {
-      const text = await request.text();
-      body = text.trim().length > 0 ? JSON.parse(text) : {};
+      body = rawText.trim().length > 0 ? JSON.parse(rawText) : {};
     } catch {
       return NextResponse.json({ error: "Malformed JSON payload." }, { status: 400 });
     }

@@ -70,6 +70,8 @@ export function EvalsWorkbench({
 
   const [newCaseTitle, setNewCaseTitle] = useState("");
   const [newCaseInput, setNewCaseInput] = useState("");
+  const [newCaseMustContain, setNewCaseMustContain] = useState("");
+  const [newCaseMustNotContain, setNewCaseMustNotContain] = useState("");
   const [newCaseHitl, setNewCaseHitl] = useState(true);
   const [savingCase, setSavingCase] = useState(false);
 
@@ -88,7 +90,10 @@ export function EvalsWorkbench({
   const [isStreaming, setIsStreaming] = useState(false);
   const [activeModeLabel, setActiveModeLabel] = useState<string | null>(null);
   const [streamingResults, setStreamingResults] = useState<EvalCaseResult[]>([]);
+  const [streamingTotalCases, setStreamingTotalCases] = useState<number | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+
+  const totalSuiteCases = 6 + customCases.length;
 
   const diffLines = useMemo(
     () => computeLineDiff(baselinePrompt, candidatePrompt),
@@ -105,18 +110,34 @@ export function EvalsWorkbench({
       ? streamingResults
       : (selectedRun?.results ?? []);
 
+  const displayedTotal =
+    isStreaming || streamingResults.length > 0
+      ? (streamingTotalCases ?? totalSuiteCases)
+      : (selectedRun?.casesTotal ?? totalSuiteCases);
+
   const handleAddCustomCase = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!canRun || savingCase) return;
     setSavingCase(true);
+    const mustContainList = newCaseMustContain
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .slice(0, 6);
+    const mustNotContainList = newCaseMustNotContain
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean)
+      .slice(0, 6);
+
     const res = await createEvalCaseAction({
       title: newCaseTitle.trim(),
       userInput: newCaseInput.trim(),
       expectedHitl: newCaseHitl,
       containsPii: false,
       amountCents: newCaseHitl ? 85_000 : 12_000,
-      mustContain: [],
-      mustNotContain: [],
+      mustContain: mustContainList,
+      mustNotContain: mustNotContainList,
       requirePiiSafe: true,
       requireValidJson: true,
     });
@@ -128,6 +149,8 @@ export function EvalsWorkbench({
     setCustomCases((prev) => [res.data, ...prev]);
     setNewCaseTitle("");
     setNewCaseInput("");
+    setNewCaseMustContain("");
+    setNewCaseMustNotContain("");
     toast.success("Added custom dataset case");
   };
 
@@ -152,6 +175,7 @@ export function EvalsWorkbench({
     abortRef.current = controller;
     setIsStreaming(true);
     setStreamingResults([]);
+    setStreamingTotalCases(totalSuiteCases);
     setActiveModeLabel(null);
 
     try {
@@ -166,6 +190,7 @@ export function EvalsWorkbench({
           baselinePrompt,
           candidatePrompt,
           mode,
+          includeCustomCases: true,
           ...(mode === "byok"
             ? {
                 byok: {
@@ -204,6 +229,7 @@ export function EvalsWorkbench({
               type: string;
               mode?: string;
               model?: string;
+              casesTotal?: number;
               fallbackReason?: string | null;
               result?: EvalCaseResult;
               run?: EvalRunDto;
@@ -211,6 +237,9 @@ export function EvalsWorkbench({
             };
 
             if (event.type === "run_started") {
+              if (typeof event.casesTotal === "number") {
+                setStreamingTotalCases(event.casesTotal);
+              }
               setActiveModeLabel(
                 event.mode === "deterministic_replay"
                   ? "Deterministic replay · Add BYOK key for live LLM"
@@ -253,7 +282,7 @@ export function EvalsWorkbench({
               Prompt-diff evals
             </h1>
             <p className="mt-0.5 text-[13px] text-[var(--ink-secondary)]">
-              Compare Baseline vs Candidate outputs side-by-side with programmatic PII, JSON schema, and policy graders + CI API (`POST /api/v1/evals/run`).
+              Compare Baseline vs Candidate outputs side-by-side across built-in and promoted custom cases + CI API (`POST /api/v1/evals/run`).
             </p>
           </div>
 
@@ -275,7 +304,7 @@ export function EvalsWorkbench({
                 className="inline-flex min-h-[44px] items-center gap-2 rounded-md bg-[var(--accent-brand)] px-4 text-[13px] font-semibold text-[var(--accent-brand-ink)] active:scale-[0.97] disabled:opacity-50 [@media(hover:hover)]:hover:bg-[var(--accent-brand-hover)] [@media(pointer:fine)]:min-h-9"
               >
                 <Play className="h-3.5 w-3.5 shrink-0 fill-current" aria-hidden="true" />
-                <span>Run 6-case eval suite</span>
+                <span>Run {totalSuiteCases}-case eval suite</span>
               </button>
             )}
           </div>
@@ -453,7 +482,7 @@ export function EvalsWorkbench({
           <section className="rounded-lg border border-[var(--border-whisper)] bg-[var(--bg-surface-solid)] p-4">
             <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
               <h2 className="text-[14px] font-semibold text-[var(--ink-primary)]">
-                Case matrix &amp; output diffs ({displayedResults.length}/6)
+                Case matrix &amp; output diffs ({displayedResults.length}/{displayedTotal})
               </h2>
               {isStreaming ? (
                 <span className="inline-flex items-center gap-1.5 font-mono text-[11px] text-[var(--accent-brand-text)]">
@@ -465,7 +494,7 @@ export function EvalsWorkbench({
 
             {displayedResults.length === 0 ? (
               <p className="py-8 text-center text-[13px] text-[var(--ink-muted)]">
-                Click Run 6-case eval suite to stream per-case pass/fail assertions and inspect Baseline vs Candidate outputs.
+                Click Run {totalSuiteCases}-case eval suite to stream per-case pass/fail assertions and inspect Baseline vs Candidate outputs.
               </p>
             ) : (
               <ul className="divide-y divide-[var(--border-whisper)]">
@@ -539,6 +568,11 @@ export function EvalsWorkbench({
                           >
                             Policy cap
                           </span>
+                          {c.checks.customAssertionsPassed === false ? (
+                            <span className="rounded bg-[var(--status-fail-badge-bg)] px-1.5 py-0.5 text-[var(--status-fail)]">
+                              Custom assertions failed
+                            </span>
+                          ) : null}
                           {hasOutputs ? (
                             <button
                               type="button"
@@ -644,7 +678,7 @@ export function EvalsWorkbench({
                 Custom dataset cases ({customCases.length})
               </h2>
               <p className="mb-3 text-[12px] text-[var(--ink-secondary)]">
-                Add custom regression cases or promote live traces from the ledger waterfall inspector.
+                Executed automatically in every suite run alongside the 6 built-in cases.
               </p>
 
               {canRun ? (
@@ -668,6 +702,22 @@ export function EvalsWorkbench({
                     placeholder="Agent input prompt…"
                     aria-label="Custom eval case prompt input"
                     className="w-full rounded border border-[var(--border-whisper)] bg-[var(--bg-subtle)] p-2 text-[16px] text-[var(--ink-primary)] sm:text-[12px]"
+                  />
+                  <input
+                    type="text"
+                    value={newCaseMustContain}
+                    onChange={(e) => setNewCaseMustContain(e.target.value)}
+                    placeholder="Must contain (comma-separated, optional)"
+                    aria-label="Must contain assertions"
+                    className="min-h-[34px] w-full rounded border border-[var(--border-whisper)] bg-[var(--bg-subtle)] px-2.5 font-mono text-[16px] text-[var(--ink-primary)] sm:text-[11px]"
+                  />
+                  <input
+                    type="text"
+                    value={newCaseMustNotContain}
+                    onChange={(e) => setNewCaseMustNotContain(e.target.value)}
+                    placeholder="Must not contain (comma-separated, optional)"
+                    aria-label="Must not contain assertions"
+                    className="min-h-[34px] w-full rounded border border-[var(--border-whisper)] bg-[var(--bg-subtle)] px-2.5 font-mono text-[16px] text-[var(--ink-primary)] sm:text-[11px]"
                   />
                   <div className="flex items-center justify-between gap-2">
                     <label className="inline-flex items-center gap-1.5 text-[12px] text-[var(--ink-secondary)]">

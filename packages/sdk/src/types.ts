@@ -114,6 +114,7 @@ export interface RequestApprovalInput {
   estimatedImpactCents?: number;
   proposedPayload: Record<string, unknown>;
   callbackUrl?: string;
+  callbackSecret?: string;
   ttlSeconds?: number;
 }
 

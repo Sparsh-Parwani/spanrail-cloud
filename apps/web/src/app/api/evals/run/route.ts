@@ -8,11 +8,20 @@ import { SandboxWriteCapError } from "@/dal/traces";
 import { assertSameOriginRequest, CsrfError } from "@/lib/csrf";
 
 export const maxDuration = 60;
+const MAX_EVAL_BODY_BYTES = 64 * 1024;
 
 export async function POST(request: NextRequest) {
   let ctx;
   try {
     assertSameOriginRequest(request);
+    const contentLength = Number(request.headers.get("content-length") ?? "0");
+    if (contentLength > MAX_EVAL_BODY_BYTES) {
+      return NextResponse.json(
+        { error: "Evaluation request body exceeds 64 KB limit.", code: "PAYLOAD_TOO_LARGE" },
+        { status: 413 }
+      );
+    }
+
     ctx = await resolveWorkspaceContext();
     if (!ctx || ctx.kind === "readonly_preview") {
       return NextResponse.json({ error: "Workspace context required." }, { status: 401 });
@@ -40,9 +49,17 @@ export async function POST(request: NextRequest) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
+  const rawText = await request.text();
+  if (Buffer.byteLength(rawText, "utf8") > MAX_EVAL_BODY_BYTES) {
+    return NextResponse.json(
+      { error: "Evaluation request body exceeds 64 KB limit.", code: "PAYLOAD_TOO_LARGE" },
+      { status: 413 }
+    );
+  }
+
   let body: unknown;
   try {
-    body = await request.json();
+    body = JSON.parse(rawText);
   } catch {
     return NextResponse.json({ error: "Malformed JSON body." }, { status: 400 });
   }

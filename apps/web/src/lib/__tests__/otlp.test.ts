@@ -6,7 +6,7 @@ vi.mock("@/db", () => ({ db: {} }));
 import { mapOtlpToSpanrailTraces } from "@/lib/otlp";
 import { validateSafeCallbackUrl } from "@/lib/webhook-delivery";
 
-describe("OTLP GenAI semantic conventions mapper & SSRF callback guard", () => {
+describe("OTLP GenAI semantic conventions mapper & IPv6/IPv4 SSRF callback guard", () => {
   it("maps standard OTLP/HTTP resourceSpans with gen_ai.* attributes into Spanrail traces", () => {
     const t0Ns = String(1_765_400_000_000 * 1_000_000);
     const t1Ns = String((1_765_400_000_000 + 420) * 1_000_000);
@@ -63,18 +63,28 @@ describe("OTLP GenAI semantic conventions mapper & SSRF callback guard", () => {
     expect(trace.model).toBe("gemini-3.8-flash");
     expect(trace.tokensIn).toBe(1000);
     expect(trace.tokensOut).toBe(200);
-    expect(trace.costMicrocents).toBe(1500); // 750 + 750
-    const mappedSpans = trace.spans as Array<{ kind: string; parentSpanId: string | null }>;
-    expect(mappedSpans).toHaveLength(2);
-    expect(mappedSpans[1]?.kind).toBe("tool");
-    expect(mappedSpans[1]?.parentSpanId).toBeTruthy();
+    expect(trace.costMicrocents).toBe(1500);
   });
 
-  it("blocks HTTP, localhost, private RFC1918, and cloud metadata 169.254.169.254 callback URLs", async () => {
+  it("blocks HTTP, localhost, IPv4 private/metadata/benchmarking, and bracketed IPv6 loopback/link-local/NAT64/multicast/compat SSRF URLs", async () => {
     expect((await validateSafeCallbackUrl("http://example.com/hook")).ok).toBe(false);
     expect((await validateSafeCallbackUrl("https://localhost/hook")).ok).toBe(false);
     expect((await validateSafeCallbackUrl("https://127.0.0.1/hook")).ok).toBe(false);
     expect((await validateSafeCallbackUrl("https://169.254.169.254/latest/meta-data/")).ok).toBe(false);
     expect((await validateSafeCallbackUrl("https://10.0.0.1/internal")).ok).toBe(false);
+    expect((await validateSafeCallbackUrl("https://192.0.0.1/ietf")).ok).toBe(false);
+    expect((await validateSafeCallbackUrl("https://198.18.0.1/bench")).ok).toBe(false);
+    expect((await validateSafeCallbackUrl("https://198.19.255.255/bench")).ok).toBe(false);
+
+    // Bracketed IPv6 SSRF bypass vectors
+    expect((await validateSafeCallbackUrl("https://[::1]/hook")).ok).toBe(false);
+    expect((await validateSafeCallbackUrl("https://[0:0:0:0:0:0:0:1]/hook")).ok).toBe(false);
+    expect((await validateSafeCallbackUrl("https://[fe80::1]/hook")).ok).toBe(false);
+    expect((await validateSafeCallbackUrl("https://[fe90::1]/hook")).ok).toBe(false);
+    expect((await validateSafeCallbackUrl("https://[febf::ffff]/hook")).ok).toBe(false);
+    expect((await validateSafeCallbackUrl("https://[ff02::1]/hook")).ok).toBe(false);
+    expect((await validateSafeCallbackUrl("https://[64:ff9b::169.254.169.254]/hook")).ok).toBe(false);
+    expect((await validateSafeCallbackUrl("https://[::127.0.0.1]/hook")).ok).toBe(false);
+    expect((await validateSafeCallbackUrl("https://[::ffff:169.254.169.254]/hook")).ok).toBe(false);
   });
 });

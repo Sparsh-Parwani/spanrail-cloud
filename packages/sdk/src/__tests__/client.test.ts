@@ -6,6 +6,7 @@ import {
   redactPiiString,
   SpanrailLoopAbortError,
   SpanrailSpendCapError,
+  verifyHitlWebhookSignature,
 } from "../index";
 
 describe("@spanrail/sdk v0.2 client & inline guardrails", () => {
@@ -233,5 +234,50 @@ describe("@spanrail/sdk v0.2 client & inline guardrails", () => {
     const decided = await client.awaitApproval("cp-1", { pollIntervalMs: 250, timeoutMs: 2000 });
     expect(decided.state).toBe("COMPLETED");
     expect(decided.editedPayload?.amount_cents).toBe(45000);
+  });
+
+  it("verifies valid X-Spanrail-Signature HMAC-SHA256 headers and rejects tampered bodies or expired timestamps", async () => {
+    const secret = "whsec_0123456789abcdef0123456789abcdef0123456789abcdef";
+    const rawBody = JSON.stringify({ event: "hitl.checkpoint.decided", checkpointId: "cp-1", state: "COMPLETED" });
+    const nowSec = 1_765_400_000;
+
+    const encoder = new TextEncoder();
+    const key = await globalThis.crypto.subtle.importKey(
+      "raw",
+      encoder.encode(secret),
+      { name: "HMAC", hash: "SHA-256" },
+      false,
+      ["sign"]
+    );
+    const sigBuf = await globalThis.crypto.subtle.sign("HMAC", key, encoder.encode(`${nowSec}.${rawBody}`));
+    const hex = Array.from(new Uint8Array(sigBuf), (b) => b.toString(16).padStart(2, "0")).join("");
+    const header = `t=${nowSec},v1=${hex}`;
+
+    const okRes = await verifyHitlWebhookSignature({
+      rawBody,
+      signatureHeader: header,
+      secret,
+      nowSec: nowSec + 12,
+    });
+    expect(okRes.valid).toBe(true);
+
+    const tamperedRes = await verifyHitlWebhookSignature({
+      rawBody: `${rawBody} `,
+      signatureHeader: header,
+      secret,
+      nowSec,
+    });
+    expect(tamperedRes.valid).toBe(false);
+    expect(tamperedRes.reason).toBe("signature_mismatch");
+
+    const replayRes = await verifyHitlWebhookSignature({
+      rawBody,
+      signatureHeader: header,
+      secret,
+      toleranceSec: 300,
+      nowSec: nowSec + 600,
+    });
+    expect(replayRes.valid).toBe(false);
+    expect(replayRes.reason).toBe("timestamp_outside_tolerance");
   });
 });

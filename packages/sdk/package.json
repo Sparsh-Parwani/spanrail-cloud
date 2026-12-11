@@ -1,35 +1,35 @@
 {
-  "name": "@spanrail/sdk",
-  "version": "0.1.0",
-  "description": "Zero-dependency TypeScript ingestion SDK for Spanrail Cloud AI agent observability and HITL governance.",
-  "author": "Sparsh Parwani",
-  "license": "MIT",
-  "type": "module",
-  "main": "./dist/index.cjs",
-  "module": "./dist/index.js",
-  "types": "./dist/index.d.ts",
-  "exports": {
-    ".": {
-      "types": "./dist/index.d.ts",
-      "import": "./dist/index.js",
-      "require": "./dist/index.cjs"
-    }
-  },
-  "files": [
-    "dist",
-    "README.md"
-  ],
-  "engines": {
-    "node": ">=22.0.0"
-  },
-  "scripts": {
-    "build": "tsup",
-    "typecheck": "tsc --noEmit",
-    "test": "vitest run --passWithNoTests"
-  },
-  "devDependencies": {
-    "tsup": "^8.4.0",
-    "typescript": "^5.8.0",
-    "vitest": "^3.1.0"
-  }
+    "name":  "@spanrail/sdk",
+    "version":  "0.2.0",
+    "description":  "Zero-dependency TypeScript ingestion SDK for Spanrail Cloud AI agent observability and HITL governance.",
+    "author":  "Sparsh Parwani",
+    "license":  "MIT",
+    "type":  "module",
+    "main":  "./dist/index.cjs",
+    "module":  "./dist/index.js",
+    "types":  "./dist/index.d.ts",
+    "exports":  {
+                    ".":  {
+                              "types":  "./dist/index.d.ts",
+                              "import":  "./dist/index.js",
+                              "require":  "./dist/index.cjs"
+                          }
+                },
+    "files":  [
+                  "dist",
+                  "README.md"
+              ],
+    "engines":  {
+                    "node":  "\u003e=22.0.0"
+                },
+    "scripts":  {
+                    "build":  "tsup",
+                    "typecheck":  "tsc --noEmit",
+                    "test":  "vitest run --passWithNoTests"
+                },
+    "devDependencies":  {
+                            "tsup":  "^8.4.0",
+                            "typescript":  "^5.8.0",
+                            "vitest":  "^3.1.0"
+                        }
 }

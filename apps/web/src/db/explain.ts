@@ -50,7 +50,7 @@ async function main() {
                 t.latency_ms, t.cost_microcents, t.starred, t.reviewed, t.started_at, t.is_fixture_base
               FROM traces t
               WHERE t.sandbox_id = ${DUMMY_SANDBOX_UUID}::uuid
-              ORDER BY t.started_at DESC, t.id DESC
+              ORDER BY t.started_at DESC NULLS LAST, t.id DESC NULLS LAST
               LIMIT 101
             )
             UNION ALL
@@ -67,14 +67,14 @@ async function main() {
                     AND o.trace_id = t.id
                     AND o.deleted = true
                 )
-              ORDER BY t.started_at DESC, t.id DESC
+              ORDER BY t.started_at DESC NULLS LAST, t.id DESC NULLS LAST
               LIMIT 101
             )
           ),
           page_rows AS (
             SELECT *
             FROM top_candidates t
-            ORDER BY t.started_at DESC, t.id DESC
+            ORDER BY t.started_at DESC NULLS LAST, t.id DESC NULLS LAST
             LIMIT 101
           )
           SELECT
@@ -85,13 +85,13 @@ async function main() {
           FROM page_rows p
           LEFT JOIN sandbox_trace_overrides o
             ON p.is_fixture_base = true AND o.sandbox_id = ${DUMMY_SANDBOX_UUID}::uuid AND o.trace_id = p.id
-          ORDER BY p.started_at DESC, p.id DESC
+          ORDER BY p.started_at DESC NULLS LAST, p.id DESC NULLS LAST
         `,
         exec
       ),
       await capturePlan(
         "2. Sandbox Faceted Filter (status = 'blocked' AND service_name = 'refund-agent', LIMIT 101)",
-        "idx_traces_status_svc (status, service_name, started_at DESC, id DESC)",
+        "idx_traces_status_svc (status, service_name, started_at DESC NULLS LAST, id DESC NULLS LAST)",
         sql`
           EXPLAIN (ANALYZE, BUFFERS)
           SELECT t.id, t.external_trace_id, t.started_at, t.latency_ms, t.cost_microcents
@@ -106,14 +106,14 @@ async function main() {
                 AND o.trace_id = t.id
                 AND o.deleted = true
             )
-          ORDER BY t.started_at DESC, t.id DESC
+          ORDER BY t.started_at DESC NULLS LAST, t.id DESC NULLS LAST
           LIMIT 101
         `,
         exec
       ),
       await capturePlan(
         "3. Signed-In Organization Faceted Trace Lookup (LIMIT 101)",
-        "idx_traces_org_status_svc (org_id, status, service_name, started_at DESC, id DESC)",
+        "idx_traces_org_status_svc (org_id, status, service_name, started_at DESC NULLS LAST, id DESC NULLS LAST)",
         sql`
           EXPLAIN (ANALYZE, BUFFERS)
           SELECT id, external_trace_id, service_name, status, started_at, latency_ms, cost_microcents
@@ -121,27 +121,27 @@ async function main() {
           WHERE org_id = ${DUMMY_ORG_ID}
             AND status = 'ok'
             AND service_name = 'refund-agent'
-          ORDER BY started_at DESC, id DESC
+          ORDER BY started_at DESC NULLS LAST, id DESC NULLS LAST
           LIMIT 101
         `,
         exec
       ),
       await capturePlan(
         "4. Actual SSE HITL Delta Poll (getHitlCheckpointsDelta: seq > $1 OR updated_at > $2)",
-        "idx_hitl_sandbox_updated_seq (sandbox_id, updated_at DESC, seq DESC) WHERE sandbox_id IS NOT NULL",
+        "idx_hitl_sandbox_updated_seq (sandbox_id, updated_at DESC NULLS LAST, seq DESC NULLS LAST)",
         sql`
           EXPLAIN (ANALYZE, BUFFERS)
           SELECT id, seq, state, agent_name, tool_name, updated_at
           FROM hitl_checkpoints
           WHERE sandbox_id = ${DUMMY_SANDBOX_UUID}::uuid
             AND (seq > 0 OR updated_at > ${sinceIso}::timestamptz)
-          ORDER BY updated_at DESC, seq DESC
+          ORDER BY updated_at DESC NULLS LAST, seq DESC NULLS LAST
           LIMIT 50
         `,
         exec
       ),
       await capturePlan(
-        "5. Trigram Substring Search (ILIKE '%refund%', LIMIT 101)",
+        "5. Trigram Substring Search (ILIKE '%tr_fx_0099%', LIMIT 101)",
         "idx_traces_svc_trgm / idx_traces_ext_trgm / idx_traces_model_trgm (pg_trgm GIN)",
         sql`
           EXPLAIN (ANALYZE, BUFFERS)
@@ -149,7 +149,7 @@ async function main() {
           FROM traces
           WHERE is_fixture_base = true
             AND (external_trace_id ILIKE '%tr_fx_0099%' OR service_name ILIKE '%tr_fx_0099%' OR model ILIKE '%tr_fx_0099%')
-          ORDER BY started_at DESC, id DESC
+          ORDER BY started_at DESC NULLS LAST, id DESC NULLS LAST
           LIMIT 101
         `,
         exec

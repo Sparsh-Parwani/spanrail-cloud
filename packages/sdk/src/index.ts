@@ -9,6 +9,11 @@ export {
   SpanrailLoopAbortError,
   SpanrailSpendCapError,
 } from "./guardrails";
+export {
+  verifyHitlWebhookSignature,
+  type VerifyHitlWebhookInput,
+  type VerifyHitlWebhookResult,
+} from "./webhook";
 export type {
   AISDKLifecycleHooks,
   AISDKStepLike,

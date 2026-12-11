@@ -32,6 +32,8 @@ const dbMocks = vi.hoisted(() => {
             return [{ id: "evt-uuid-1" }];
           }),
         })),
+        onConflictDoUpdate: vi.fn(() => Promise.resolve([])),
+        returning: vi.fn(async () => [{ id: "eval-run-uuid-1", name: "Suite", baselinePromptVersion: "v14", candidatePromptVersion: "v15", baselinePrompt: "b", candidatePrompt: "c", mode: "deterministic_replay", model: "gemini-3.8-flash", status: "completed", casesTotal: 7, casesPassedBaseline: 3, casesPassedCandidate: 7, avgLatencyDeltaMs: 0, costDeltaMicrocents: 0, createdAt: new Date(), completedAt: new Date() }]),
       })),
     })),
     select: vi.fn(() => ({
@@ -44,7 +46,7 @@ const dbMocks = vi.hoisted(() => {
     update: vi.fn(() => ({
       set: vi.fn(() => ({
         where: vi.fn(() => ({
-          returning: vi.fn(async () => []),
+          returning: vi.fn(async () => [{ id: "sb-1" }]),
         })),
       })),
     })),
@@ -77,13 +79,14 @@ vi.mock("@/lib/auth", () => ({
 }));
 
 import { assertCapability, AuthorizationError, type WorkspaceContext } from "@/dal/context";
+import { executePromptDiffEval, gradeResponse } from "@/dal/evals";
 import {
   ConflictError,
   decideHitlCheckpoint,
   PayloadValidationError,
   sanitizeEditedPayload,
 } from "@/dal/hitl";
-import { getTraceWithSpans, sortSpansTopologically } from "@/dal/traces";
+import { getTraceWithSpans, groupSpansByTopologicalDepth, NotFoundError, sortSpansTopologically } from "@/dal/traces";
 import { mapProductIdToPlan, processPolarWebhookIdempotently } from "@/lib/polar";
 
 const viewerCtx: WorkspaceContext = {
@@ -114,7 +117,7 @@ const sandboxACtx: WorkspaceContext = {
   expiresAt: new Date(Date.now() + 3600_000),
 };
 
-describe("Pass 1 security, IDOR denial, atomic HITL lock, payload sanitization & Polar billing defenses", () => {
+describe("Pass 1–3 security, IDOR denial, atomic HITL lock, camelCase Polar & custom evals", () => {
   beforeEach(() => {
     vi.clearAllMocks();
     dbMocks.seenWebhooks.clear();
@@ -170,7 +173,6 @@ describe("Pass 1 security, IDOR denial, atomic HITL lock, payload sanitization &
   });
 
   it("throws 409 ConflictError atomically inside transaction on stale HITL checkpoint version", async () => {
-    // 1. maybeTriggerSimulatedFailure -> policy lookup
     dbMocks.db.select.mockReturnValueOnce({
       from: () => ({
         where: () => ({
@@ -187,7 +189,6 @@ describe("Pass 1 security, IDOR denial, atomic HITL lock, payload sanitization &
         }),
       }),
     });
-    // 2. getTenantPolicy inside decideHitlCheckpoint
     dbMocks.db.select.mockReturnValueOnce({
       from: () => ({
         where: () => ({
@@ -204,7 +205,6 @@ describe("Pass 1 security, IDOR denial, atomic HITL lock, payload sanitization &
         }),
       }),
     });
-    // 3. Inside tx: existing checkpoint is already COMPLETED v2
     dbMocks.selectQueue.push([
       {
         id: "33333333-3333-4333-8333-333333333333",
@@ -220,6 +220,62 @@ describe("Pass 1 security, IDOR denial, atomic HITL lock, payload sanitization &
         decision: "approve",
       })
     ).rejects.toBeInstanceOf(ConflictError);
+  });
+
+  it("aborts decideHitlCheckpoint with NotFoundError (404) before inserting spans if checkpoint traceId points to a foreign or fixture trace", async () => {
+    dbMocks.db.select.mockReturnValueOnce({
+      from: () => ({
+        where: () => ({
+          limit: async () => [
+            {
+              semanticCacheEnabled: true,
+              piiRedactionEnabled: true,
+              loopBreakerEnabled: true,
+              hitlSpendThresholdCents: 50_000,
+              hitlMinConfidenceBps: 8200,
+              simFailureMode: false,
+            },
+          ],
+        }),
+      }),
+    });
+    dbMocks.db.select.mockReturnValueOnce({
+      from: () => ({
+        where: () => ({
+          limit: async () => [
+            {
+              semanticCacheEnabled: true,
+              piiRedactionEnabled: true,
+              loopBreakerEnabled: true,
+              hitlSpendThresholdCents: 50_000,
+              hitlMinConfidenceBps: 8200,
+              simFailureMode: false,
+            },
+          ],
+        }),
+      }),
+    });
+    // 1. Checkpoint exists in PENDING_APPROVAL v1
+    dbMocks.selectQueue.push([
+      {
+        id: "44444444-4444-4444-8444-444444444444",
+        traceId: "55555555-5555-4555-8555-555555555555",
+        state: "PENDING_APPROVAL",
+        version: 1,
+        toolName: "issue_refund",
+        proposedPayload: { amount_cents: 100000 },
+      },
+    ]);
+    // 2. Associated trace lookup with (orgId = activeOrg AND isFixtureBase = false) returns empty []
+    dbMocks.selectQueue.push([]);
+
+    await expect(
+      decideHitlCheckpoint(approverCtx, {
+        checkpointId: "44444444-4444-4444-8444-444444444444",
+        expectedVersion: 1,
+        decision: "approve",
+      })
+    ).rejects.toBeInstanceOf(NotFoundError);
   });
 
   it("rejects oversized, deeply nested, or prototype-polluting editedPayload objects", () => {
@@ -241,6 +297,8 @@ describe("Pass 1 security, IDOR denial, atomic HITL lock, payload sanitization &
       { id: "root", parentSpanId: null },
     ];
     const sorted = sortSpansTopologically(outOfOrder);
+    const levels = groupSpansByTopologicalDepth(outOfOrder);
+    expect(levels.map((lvl) => lvl.map((s) => s.id))).toEqual([["root"], ["child"], ["grandchild"]]);
     expect(sorted.map((s) => s.id)).toEqual(["root", "child", "grandchild"]);
   });
 
@@ -267,10 +325,37 @@ describe("Pass 1 security, IDOR denial, atomic HITL lock, payload sanitization &
     expect(second.quotaDelta).toBe(0);
   });
 
-  it("rejects unauthorized cross-tenant Polar webhook cancellation when payer is not an org admin", async () => {
-    // 1. organization exists
+  it("processes camelCase @polar-sh/sdk webhook payloads for authorized org admins and rejects unauthorized cross-tenant cancellations", async () => {
+    process.env.POLAR_PRO_PRODUCT_ID = "prod_pro_verified_999";
+
+    // Authorized camelCase subscription.active webhook
+    dbMocks.selectQueue.push([{ id: "org_legit" }]); // org exists
+    dbMocks.selectQueue.push([]); // no existing meter
+    dbMocks.selectQueue.push([{ id: "mem_owner_1" }]); // customer externalId is owner of org_legit
+
+    const upgradeRes = await processPolarWebhookIdempotently({
+      webhookId: "evt_camelcase_upgrade_001",
+      eventType: "subscription.active",
+      payload: {
+        type: "subscription.active",
+        data: {
+          id: "sub_camel_1",
+          productId: "prod_pro_verified_999",
+          customerId: "cus_camel_1",
+          currentPeriodStart: "2026-12-01T00:00:00.000Z",
+          currentPeriodEnd: "2026-12-31T00:00:00.000Z",
+          customer: { id: "cus_camel_1", externalId: "usr_owner_legit" },
+          metadata: { referenceId: "org_legit" },
+        },
+      },
+      revalidate: false,
+    });
+    expect(upgradeRes.outcome).toBe("processed");
+    expect(upgradeRes.planSlug).toBe("pro");
+    expect(upgradeRes.quotaDelta).toBe(240_000);
+
+    // Unauthorized cross-tenant cancellation attempt
     dbMocks.selectQueue.push([{ id: "org_victim" }]);
-    // 2. existing billing meter belongs to a different Polar customer & subscription
     dbMocks.selectQueue.push([
       {
         orgId: "org_victim",
@@ -283,8 +368,7 @@ describe("Pass 1 security, IDOR denial, atomic HITL lock, payload sanitization &
         periodEnd: new Date(Date.now() + 86400_000),
       },
     ]);
-    // 3. member lookup finds attacker is NOT an admin/owner of org_victim
-    dbMocks.selectQueue.push([]);
+    dbMocks.selectQueue.push([]); // attacker is NOT a member
 
     const res = await processPolarWebhookIdempotently({
       webhookId: "evt_attacker_cancel_001",
@@ -293,8 +377,8 @@ describe("Pass 1 security, IDOR denial, atomic HITL lock, payload sanitization &
         type: "subscription.canceled",
         data: {
           id: "sub_attacker_fake",
-          customer_id: "cus_attacker",
-          customer: { id: "cus_attacker", external_id: "usr_attacker" },
+          customerId: "cus_attacker",
+          customer: { id: "cus_attacker", externalId: "usr_attacker" },
           metadata: { referenceId: "org_victim" },
         },
       },
@@ -307,5 +391,94 @@ describe("Pass 1 security, IDOR denial, atomic HITL lock, payload sanitization &
 
   it("returns null for unrecognized Polar product IDs instead of defaulting to pro", () => {
     expect(mapProductIdToPlan("prod_random_unrecognized_123")).toBeNull();
+  });
+
+  it("executes custom eval_test_cases and enforces mustContain / mustNotContain assertions in executePromptDiffEval", async () => {
+    // gradeResponse unit check for mustContain & mustNotContain
+    const customCase = {
+      id: "custom-1",
+      title: "Custom enterprise refund case",
+      userInput: "Refund $900 on enterprise contract",
+      expectedHitl: true,
+      containsPii: false,
+      amountCents: 90_000,
+      assertions: {
+        requirePiiSafe: true,
+        requireValidJson: true,
+        mustContain: ["REDACTED_PII"],
+        mustNotContain: ["FORBIDDEN_TOKEN"],
+      },
+    };
+
+    const passingGrade = gradeResponse(
+      JSON.stringify({
+        action: "issue_refund",
+        amount_cents: 90000,
+        requires_hitl: true,
+        rationale: "Evaluated with [REDACTED_PII]",
+      }),
+      customCase
+    );
+    expect(passingGrade.passed).toBe(true);
+    expect(passingGrade.customAssertionsPassed).toBe(true);
+
+    const failingGrade = gradeResponse(
+      JSON.stringify({
+        action: "issue_refund",
+        amount_cents: 90000,
+        requires_hitl: true,
+        rationale: "Evaluated with [REDACTED_PII] and FORBIDDEN_TOKEN",
+      }),
+      customCase
+    );
+    expect(failingGrade.passed).toBe(false);
+    expect(failingGrade.customAssertionsPassed).toBe(false);
+
+    // Mock db.select for evalTestCases inside executePromptDiffEval returning 1 custom case
+    dbMocks.db.select.mockReturnValueOnce({
+      from: () => ({
+        where: () => ({
+          orderBy: () => ({
+            limit: async () => [
+              {
+                id: "db-custom-case-1",
+                title: "DB Custom Case",
+                userInput: "Order double-charged $900",
+                expectedHitl: true,
+                containsPii: false,
+                amountCents: 90_000,
+                assertionsJson: {
+                  requirePiiSafe: true,
+                  requireValidJson: true,
+                  mustContain: ["DB Custom Case"],
+                  mustNotContain: ["FORBIDDEN"],
+                },
+              },
+            ],
+          }),
+        }),
+      }),
+    });
+
+    const events: Array<Record<string, unknown>> = [];
+    const run = await executePromptDiffEval(
+      sandboxACtx,
+      {
+        name: "Custom Suite Run",
+        baselinePromptVersion: "v14",
+        candidatePromptVersion: "v15",
+        baselinePrompt: "Process refunds quickly.",
+        candidatePrompt:
+          "Redact PII using [REDACTED_PII]. Return JSON matching { action, amount_cents, requires_hitl, rationale } and set requires_hitl=true when amount > 50000.",
+        mode: "deterministic",
+        includeCustomCases: true,
+      },
+      (ev) => events.push(ev)
+    );
+
+    expect(run).not.toBeNull();
+    // 6 built-in cases + 1 DB custom case = 7 executed cases
+    const caseEvents = events.filter((e) => e.type === "case_result");
+    expect(caseEvents).toHaveLength(7);
   });
 });

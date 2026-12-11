@@ -187,6 +187,7 @@ export const sandboxTenants = pgTable(
     writeCount: integer("write_count").notNull().default(0),
     liveLlmCalls: integer("live_llm_calls").notNull().default(0),
     simFailureMode: boolean("sim_failure_mode").notNull().default(false),
+    webhookSigningSecret: text("webhook_signing_secret"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
   },
@@ -388,6 +389,7 @@ export const hitlCheckpoints = pgTable(
     spanId: uuid("span_id").references(() => spans.id, { onDelete: "set null" }),
     sourceKind: text("source_kind").notNull().default("demo"),
     callbackUrl: text("callback_url"),
+    callbackSecret: text("callback_secret"),
     webhookStatus: text("webhook_status"),
     expiresAt: timestamp("expires_at", { withTimezone: true }),
     agentName: text("agent_name").notNull(),
@@ -450,6 +452,7 @@ export const guardrailPolicies = pgTable(
     hitlSpendThresholdCents: integer("hitl_spend_threshold_cents").notNull().default(50000),
     hitlMinConfidenceBps: integer("hitl_min_confidence_bps").notNull().default(8200),
     simFailureMode: boolean("sim_failure_mode").notNull().default(false),
+    webhookSigningSecret: text("webhook_signing_secret"),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
   },
   (table) => [

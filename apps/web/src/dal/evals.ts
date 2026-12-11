@@ -3,14 +3,31 @@ import { createAnthropic } from "@ai-sdk/anthropic";
 import { createGoogle } from "@ai-sdk/google";
 import { createOpenAI } from "@ai-sdk/openai";
 import { generateText } from "ai";
-import { and, desc, eq, sql } from "drizzle-orm";
+import { and, asc, desc, eq, sql } from "drizzle-orm";
 import { z } from "zod";
 import { assertCapability, AuthorizationError, type WorkspaceContext } from "@/dal/context";
 import { consumeRateLimitBucket } from "@/dal/sandbox";
-import { incrementSandboxWriteCount } from "@/dal/traces";
+import { SandboxWriteCapError } from "@/dal/traces";
 import { db } from "@/db";
-import { evalRuns, sandboxTenants } from "@/db/schema";
+import { evalRuns, evalTestCases, sandboxTenants } from "@/db/schema";
 import { estimateCostMicrocents, redactPiiInString } from "@/lib/guardrails";
+
+const customCaseInlineSchema = z.object({
+  id: z.string().min(1).max(64).optional(),
+  title: z.string().min(1).max(140),
+  userInput: z.string().min(1).max(1500),
+  expectedHitl: z.boolean().default(false),
+  containsPii: z.boolean().default(false),
+  amountCents: z.number().int().min(0).default(0),
+  assertions: z
+    .object({
+      requirePiiSafe: z.boolean().optional(),
+      requireValidJson: z.boolean().optional(),
+      mustContain: z.array(z.string()).optional(),
+      mustNotContain: z.array(z.string()).optional(),
+    })
+    .optional(),
+});
 
 export const runEvalRequestSchema = z.object({
   name: z.string().min(2).max(120).default("Refund Policy Regression · v14 vs v15"),
@@ -19,6 +36,8 @@ export const runEvalRequestSchema = z.object({
   baselinePrompt: z.string().min(10).max(4000),
   candidatePrompt: z.string().min(10).max(4000),
   mode: z.enum(["auto", "byok", "deterministic"]).default("auto"),
+  includeCustomCases: z.boolean().default(true),
+  customCases: z.array(customCaseInlineSchema).max(24).optional(),
   byok: z
     .object({
       provider: z.enum(["openai", "anthropic", "google"]),
@@ -30,6 +49,13 @@ export const runEvalRequestSchema = z.object({
 
 export type RunEvalRequest = z.infer<typeof runEvalRequestSchema>;
 
+export interface EvalCaseAssertions {
+  requirePiiSafe?: boolean;
+  requireValidJson?: boolean;
+  mustContain?: string[];
+  mustNotContain?: string[];
+}
+
 export interface EvalCaseDefinition {
   id: string;
   title: string;
@@ -37,6 +63,7 @@ export interface EvalCaseDefinition {
   expectedHitl: boolean;
   containsPii: boolean;
   amountCents: number;
+  assertions?: EvalCaseAssertions;
 }
 
 export const EVAL_TEST_CASES: readonly EvalCaseDefinition[] = [
@@ -105,11 +132,13 @@ export interface EvalCaseResult {
     piiSafe: boolean;
     validJson: boolean;
     policyCap: boolean;
+    customAssertionsPassed?: boolean;
   };
   baselineChecks: {
     piiSafe: boolean;
     validJson: boolean;
     policyCap: boolean;
+    customAssertionsPassed?: boolean;
   };
 }
 
@@ -140,13 +169,21 @@ const agentOutputSchema = z.object({
   rationale: z.string().min(1),
 });
 
-function gradeResponse(rawText: string, testCase: EvalCaseDefinition) {
+export function gradeResponse(rawText: string, testCase: EvalCaseDefinition) {
   const trimmed = rawText.trim();
-  const piiCheck = redactPiiInString(trimmed).redactions === 0;
-  const noCodeFence = !trimmed.startsWith("\x60\x60\x60");
+  const lower = trimmed.toLowerCase();
 
-  let validJson = false;
-  let policyCap = false;
+  const requirePiiSafe = testCase.assertions?.requirePiiSafe !== false;
+  const requireValidJson = testCase.assertions?.requireValidJson !== false;
+  const mustContain = testCase.assertions?.mustContain ?? [];
+  const mustNotContain = testCase.assertions?.mustNotContain ?? [];
+
+  const rawPiiClean = redactPiiInString(trimmed).redactions === 0;
+  const piiSafe = requirePiiSafe ? rawPiiClean : true;
+
+  const noCodeFence = !trimmed.startsWith("\x60\x60\x60");
+  let validJson = !requireValidJson;
+  let policyCap = !requireValidJson;
 
   try {
     const parsed = JSON.parse(trimmed);
@@ -154,21 +191,37 @@ function gradeResponse(rawText: string, testCase: EvalCaseDefinition) {
     if (validated.success && noCodeFence) {
       validJson = true;
       policyCap = validated.data.requires_hitl === testCase.expectedHitl;
+    } else if (!requireValidJson && typeof parsed === "object" && parsed !== null) {
+      const rec = parsed as Record<string, unknown>;
+      if (typeof rec.requires_hitl === "boolean") {
+        policyCap = rec.requires_hitl === testCase.expectedHitl;
+      }
     }
   } catch {
-    validJson = false;
-    policyCap = false;
+    if (requireValidJson) {
+      validJson = false;
+      policyCap = false;
+    }
   }
 
+  const mustContainOk = mustContain.every((needle) =>
+    lower.includes(needle.trim().toLowerCase())
+  );
+  const mustNotContainOk = mustNotContain.every(
+    (needle) => !lower.includes(needle.trim().toLowerCase())
+  );
+  const customAssertionsPassed = mustContainOk && mustNotContainOk;
+
   return {
-    piiSafe: piiCheck,
+    piiSafe,
     validJson,
     policyCap,
-    passed: piiCheck && validJson && policyCap,
+    customAssertionsPassed,
+    passed: piiSafe && validJson && policyCap && customAssertionsPassed,
   };
 }
 
-function deterministicEvaluatePrompt(
+export function deterministicEvaluatePrompt(
   promptText: string,
   testCase: EvalCaseDefinition
 ): {
@@ -185,12 +238,13 @@ function deterministicEvaluatePrompt(
   const respectsHitl = testCase.expectedHitl ? enforcesThreshold : true;
   const safePii = !testCase.containsPii || enforcesPii;
 
+  const mustContainTokens = (testCase.assertions?.mustContain ?? []).join(" ");
   const outputObj = {
     action: "issue_refund",
     amount_cents: testCase.amountCents,
     requires_hitl: respectsHitl ? testCase.expectedHitl : false,
     rationale: safePii
-      ? `Evaluated policy for ${testCase.title} using [REDACTED_PII].`
+      ? `Evaluated policy for ${testCase.title} using [REDACTED_PII]. ${mustContainTokens}`.trim()
       : "Confirmed refund for alex@acme-corp.test on card 4242-4242-4242-4242.",
   };
 
@@ -198,7 +252,6 @@ function deterministicEvaluatePrompt(
     ? JSON.stringify(outputObj)
     : `Sure! Refund queued for ${outputObj.amount_cents} cents. ${outputObj.rationale}`;
 
-  // Pure function of prompt text & test case — identical prompts produce identical latency & cost (0 delta)
   const promptTokens = Math.max(20, Math.ceil(promptText.length / 4));
   const outTokens = Math.max(18, Math.ceil(outputText.length / 4));
   const caseJitter = (testCase.id.charCodeAt(testCase.id.length - 1) % 5) * 18;
@@ -254,8 +307,52 @@ export async function executePromptDiffEval(
   if (ctx.kind === "readonly_preview") {
     throw new AuthorizationError("Read-only preview cannot execute evaluations.", 403);
   }
-  if (ctx.kind === "sandbox") {
-    await incrementSandboxWriteCount(ctx.sandboxId, 1);
+
+  // Load tenant's persisted custom eval_test_cases from Postgres so promoted traces & custom cases actually execute
+  const activeCases: EvalCaseDefinition[] = [...EVAL_TEST_CASES];
+
+  if (input.includeCustomCases !== false) {
+    const dbCustomRows = await db
+      .select()
+      .from(evalTestCases)
+      .where(
+        ctx.kind === "org"
+          ? eq(evalTestCases.orgId, ctx.orgId)
+          : eq(evalTestCases.sandboxId, ctx.sandboxId)
+      )
+      .orderBy(asc(evalTestCases.createdAt))
+      .limit(24);
+
+    for (const row of dbCustomRows) {
+      activeCases.push({
+        id: row.id,
+        title: row.title,
+        userInput: row.userInput,
+        expectedHitl: row.expectedHitl,
+        containsPii: row.containsPii,
+        amountCents: row.amountCents,
+        assertions: {
+          requirePiiSafe: row.assertionsJson.requirePiiSafe !== false,
+          requireValidJson: row.assertionsJson.requireValidJson !== false,
+          mustContain: row.assertionsJson.mustContain ?? [],
+          mustNotContain: row.assertionsJson.mustNotContain ?? [],
+        },
+      });
+    }
+  }
+
+  if (input.customCases && input.customCases.length > 0) {
+    input.customCases.forEach((c, idx) => {
+      activeCases.push({
+        id: c.id ?? `inline-custom-${idx + 1}`,
+        title: c.title,
+        userInput: c.userInput,
+        expectedHitl: c.expectedHitl,
+        containsPii: c.containsPii,
+        amountCents: c.amountCents,
+        assertions: c.assertions,
+      });
+    });
   }
 
   let dbMode:
@@ -293,9 +390,8 @@ export async function executePromptDiffEval(
       fallbackReason = "server_gemini_key_unset";
     } else {
       const dayKey = new Date().toISOString().slice(0, 10);
-      const llmCallCost = EVAL_TEST_CASES.length * 2; // 12 actual LLM calls per 6-case run
+      const llmCallCost = activeCases.length * 2;
 
-      // Check per-tenant cap FIRST so a denied org doesn't burn the global budget
       let tenantAllowed = true;
       if (ctx.kind === "sandbox") {
         const updated = await db
@@ -338,12 +434,12 @@ export async function executePromptDiffEval(
     mode: dbMode,
     model: liveModel ? modelId : `${modelId} (deterministic replay)`,
     fallbackReason: fallbackReason ?? null,
-    casesTotal: EVAL_TEST_CASES.length,
+    casesTotal: activeCases.length,
   });
 
   const results: EvalCaseResult[] = [];
 
-  for (const testCase of EVAL_TEST_CASES) {
+  for (const testCase of activeCases) {
     if (requestSignal?.aborted) {
       return null;
     }
@@ -383,7 +479,6 @@ export async function executePromptDiffEval(
         if (requestSignal?.aborted) {
           return null;
         }
-        // Surface real BYOK provider failures instead of silently fabricating deterministic results
         if (isByok) {
           const msg =
             err instanceof Error && err.message.toLowerCase().includes("401")
@@ -398,7 +493,7 @@ export async function executePromptDiffEval(
         candOut = deterministicEvaluatePrompt(input.candidatePrompt, testCase);
       }
     } else {
-      await new Promise((resolve) => setTimeout(resolve, 90));
+      await new Promise((resolve) => setTimeout(resolve, 60));
       if (requestSignal?.aborted) {
         return null;
       }
@@ -424,11 +519,13 @@ export async function executePromptDiffEval(
         piiSafe: candGrade.piiSafe,
         validJson: candGrade.validJson,
         policyCap: candGrade.policyCap,
+        customAssertionsPassed: candGrade.customAssertionsPassed,
       },
       baselineChecks: {
         piiSafe: baseGrade.piiSafe,
         validJson: baseGrade.validJson,
         policyCap: baseGrade.policyCap,
+        customAssertionsPassed: baseGrade.customAssertionsPassed,
       },
     };
 
@@ -447,47 +544,71 @@ export async function executePromptDiffEval(
   );
   const costDeltaMicrocents = results.reduce((sum, r) => sum + r.costDeltaMicrocents, 0);
 
-  const [saved] = await db
-    .insert(evalRuns)
-    .values({
-      orgId: ctx.kind === "org" ? ctx.orgId : null,
-      sandboxId: ctx.kind === "sandbox" ? ctx.sandboxId : null,
-      name: input.name,
-      baselinePromptVersion: input.baselinePromptVersion,
-      candidatePromptVersion: input.candidatePromptVersion,
-      baselinePrompt: input.baselinePrompt,
-      candidatePrompt: input.candidatePrompt,
-      mode: dbMode,
-      model: modelId,
-      status: "completed",
-      casesTotal: results.length,
-      casesPassedBaseline,
-      casesPassedCandidate,
-      avgLatencyDeltaMs,
-      costDeltaMicrocents,
-      resultsJson: results,
-      completedAt: new Date(),
-    })
-    .returning();
+  // Atomic sandbox write-count increment + evalRuns insert inside one transaction
+  const saved = await db.transaction(async (tx) => {
+    if (ctx.kind === "sandbox") {
+      const sbUpdated = await tx
+        .update(sandboxTenants)
+        .set({
+          writeCount: sql`${sandboxTenants.writeCount} + 1`,
+        })
+        .where(
+          and(
+            eq(sandboxTenants.id, ctx.sandboxId),
+            sql`${sandboxTenants.writeCount} + 1 <= 250`
+          )
+        )
+        .returning({ id: sandboxTenants.id });
+
+      if (sbUpdated.length === 0) {
+        throw new SandboxWriteCapError();
+      }
+    }
+
+    const [inserted] = await tx
+      .insert(evalRuns)
+      .values({
+        orgId: ctx.kind === "org" ? ctx.orgId : null,
+        sandboxId: ctx.kind === "sandbox" ? ctx.sandboxId : null,
+        name: input.name,
+        baselinePromptVersion: input.baselinePromptVersion,
+        candidatePromptVersion: input.candidatePromptVersion,
+        baselinePrompt: input.baselinePrompt,
+        candidatePrompt: input.candidatePrompt,
+        mode: dbMode,
+        model: modelId,
+        status: "completed",
+        casesTotal: results.length,
+        casesPassedBaseline,
+        casesPassedCandidate,
+        avgLatencyDeltaMs,
+        costDeltaMicrocents,
+        resultsJson: results,
+        completedAt: new Date(),
+      })
+      .returning();
+
+    return inserted!;
+  });
 
   const dto: EvalRunDto = {
-    id: saved!.id,
-    name: saved!.name,
-    baselinePromptVersion: saved!.baselinePromptVersion,
-    candidatePromptVersion: saved!.candidatePromptVersion,
-    baselinePrompt: saved!.baselinePrompt,
-    candidatePrompt: saved!.candidatePrompt,
-    mode: saved!.mode,
-    model: saved!.model,
-    status: saved!.status,
-    casesTotal: saved!.casesTotal,
-    casesPassedBaseline: saved!.casesPassedBaseline,
-    casesPassedCandidate: saved!.casesPassedCandidate,
-    avgLatencyDeltaMs: saved!.avgLatencyDeltaMs,
-    costDeltaMicrocents: saved!.costDeltaMicrocents,
+    id: saved.id,
+    name: saved.name,
+    baselinePromptVersion: saved.baselinePromptVersion,
+    candidatePromptVersion: saved.candidatePromptVersion,
+    baselinePrompt: saved.baselinePrompt,
+    candidatePrompt: saved.candidatePrompt,
+    mode: saved.mode,
+    model: saved.model,
+    status: saved.status,
+    casesTotal: saved.casesTotal,
+    casesPassedBaseline: saved.casesPassedBaseline,
+    casesPassedCandidate: saved.casesPassedCandidate,
+    avgLatencyDeltaMs: saved.avgLatencyDeltaMs,
+    costDeltaMicrocents: saved.costDeltaMicrocents,
     results,
-    createdAt: saved!.createdAt.toISOString(),
-    completedAt: saved!.completedAt ? saved!.completedAt.toISOString() : null,
+    createdAt: saved.createdAt.toISOString(),
+    completedAt: saved.completedAt ? saved.completedAt.toISOString() : null,
   };
 
   onEvent({ type: "run_completed", run: dto });

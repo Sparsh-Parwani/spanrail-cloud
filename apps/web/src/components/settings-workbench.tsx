@@ -18,6 +18,7 @@ import { toast } from "sonner";
 import {
   createOrgApiKeyAction,
   revokeOrgApiKeyAction,
+  rotateWebhookSigningSecretAction,
   updateGuardrailPolicyAction,
   updateOrgMemberRoleAction,
 } from "@/app/actions";
@@ -26,6 +27,7 @@ import { authClient } from "@/lib/auth-client";
 import { formatCents, formatConfidence, formatTimestamp } from "@/lib/format";
 
 export interface SettingsInitialData {
+  webhookSigningSecret: string;
   members: Array<{
     memberId: string;
     userId: string;
@@ -59,6 +61,10 @@ export function SettingsWorkbench({ initialData }: { initialData: SettingsInitia
   const [spendCentsDraft, setSpendCentsDraft] = useState(policy.hitlSpendThresholdCents);
   const [minConfDraft, setMinConfDraft] = useState(policy.hitlMinConfidenceBps);
   const [savingThresholds, setSavingThresholds] = useState(false);
+
+  const [webhookSecret, setWebhookSecret] = useState(initialData.webhookSigningSecret);
+  const [copiedWebhookSecret, setCopiedWebhookSecret] = useState(false);
+  const [rotatingWebhookSecret, setRotatingWebhookSecret] = useState(false);
 
   const [apiKeys, setApiKeys] = useState(initialData.apiKeys);
   const [members, setMembers] = useState(initialData.members);
@@ -187,7 +193,7 @@ export function SettingsWorkbench({ initialData }: { initialData: SettingsInitia
               Settings &amp; guardrails
             </h1>
             <p className="mt-0.5 text-[13px] text-[var(--ink-secondary)]">
-              Live tenant policies wired directly into ingestion and the HITL gate, plus org API keys and RBAC roles.
+              Live tenant policies wired directly into ingestion and the HITL gate, plus webhook signing secrets, org API keys, and RBAC roles.
             </p>
           </div>
           {isOrg ? (
@@ -221,19 +227,19 @@ export function SettingsWorkbench({ initialData }: { initialData: SettingsInitia
                 {
                   key: "piiRedactionEnabled",
                   title: "Inline PII redaction",
-                  desc: "Automatically masks emails, SSNs, card PANs, and API tokens in ingested spans.",
+                  desc: "Automatically masks Luhn-verified card PANs, emails, SSNs, and cloud/JWT/PEM secrets in ingested spans.",
                   checked: policy.piiRedactionEnabled,
                 },
                 {
                   key: "loopBreakerEnabled",
                   title: "Infinite tool-loop breaker",
-                  desc: "Blocks traces with more than 4 consecutive identical tool executions.",
+                  desc: "Blocks traces with >= 3 consecutive identical tool calls, > 4 same-tool calls (argument-drift), or A-B-A-B ping-pong cycles across LLM steps.",
                   checked: policy.loopBreakerEnabled,
                 },
                 {
                   key: "semanticCacheEnabled",
                   title: "Semantic cache gate",
-                  desc: "Allows verified high-similarity cached spans to bypass upstream LLM calls.",
+                  desc: "Short-circuits repeated LLM planning calls via tenant-scoped semantic_cache_entries while preserving HITL spend/confidence gates.",
                   checked: policy.semanticCacheEnabled,
                 },
               ] as const
@@ -258,7 +264,6 @@ export function SettingsWorkbench({ initialData }: { initialData: SettingsInitia
             ))}
           </div>
 
-          {/* HITL Spend & Confidence Threshold Sliders */}
           <div className="grid grid-cols-1 gap-4 border-t border-[var(--border-whisper)] pt-4 md:grid-cols-2">
             <div className="space-y-2">
               <div className="flex items-center justify-between">
@@ -342,6 +347,69 @@ export function SettingsWorkbench({ initialData }: { initialData: SettingsInitia
             >
               <Switch.Thumb className="block h-4 w-4 translate-x-1 rounded-full bg-[var(--ink-primary)] transition-transform data-[checked]:translate-x-5 data-[checked]:bg-[var(--accent-brand-ink)]" />
             </Switch.Root>
+          </div>
+        </section>
+
+        {/* Outbound HITL Webhook Signing Secret (whsec_*) */}
+        <section className="space-y-3 rounded-lg border border-[var(--border-whisper)] bg-[var(--bg-surface-solid)] p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-[14px] font-semibold text-[var(--ink-primary)]">
+                Outbound HITL webhook signing secret (X-Spanrail-Signature)
+              </h2>
+              <p className="text-[12px] text-[var(--ink-secondary)]">
+                Verify callbacks with{" "}
+                <code className="font-mono text-[11px] text-[var(--ink-primary)]">
+                  {"verifyHitlWebhookSignature({ rawBody, signatureHeader, secret })"}
+                </code>{" "}
+                from <code className="font-mono text-[11px] text-[var(--ink-primary)]">@spanrail/sdk</code>.
+              </p>
+            </div>
+            {canEditPolicy ? (
+              <button
+                type="button"
+                disabled={rotatingWebhookSecret}
+                onClick={async () => {
+                  setRotatingWebhookSecret(true);
+                  const res = await rotateWebhookSigningSecretAction();
+                  setRotatingWebhookSecret(false);
+                  if (!res.ok) {
+                    toast.error(res.error);
+                    return;
+                  }
+                  setWebhookSecret(res.data.webhookSigningSecret);
+                  toast.success("Rotated outbound webhook signing secret");
+                }}
+                className="inline-flex min-h-[36px] items-center rounded border border-[var(--border-hover)] bg-[var(--bg-subtle)] px-3 text-[12px] font-medium text-[var(--ink-primary)] disabled:opacity-50"
+              >
+                {rotatingWebhookSecret ? "Rotating…" : "Rotate secret"}
+              </button>
+            ) : null}
+          </div>
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-[var(--border-whisper)] bg-[var(--bg-canvas)] px-3 py-2">
+            <code className="break-all font-mono text-[12px] text-[var(--accent-brand-text)]">
+              {webhookSecret}
+            </code>
+            <button
+              type="button"
+              onClick={async () => {
+                try {
+                  await navigator.clipboard.writeText(webhookSecret);
+                  setCopiedWebhookSecret(true);
+                  setTimeout(() => setCopiedWebhookSecret(false), 1600);
+                } catch {
+                  // Ignore
+                }
+              }}
+              className="inline-flex min-h-[32px] items-center gap-1.5 rounded bg-[var(--bg-subtle)] px-2.5 text-[11px] font-medium text-[var(--ink-primary)]"
+            >
+              {copiedWebhookSecret ? (
+                <Check className="h-3.5 w-3.5 text-[var(--status-pass)]" />
+              ) : (
+                <Copy className="h-3.5 w-3.5" />
+              )}
+              <span>{copiedWebhookSecret ? "Copied" : "Copy secret"}</span>
+            </button>
           </div>
         </section>
 

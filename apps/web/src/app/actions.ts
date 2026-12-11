@@ -25,7 +25,7 @@ import {
   type HitlCheckpointDto,
 } from "@/dal/hitl";
 import { consumeRateLimitBucket } from "@/dal/sandbox";
-import { updatePolicyPatchSchema, updateTenantPolicy } from "@/dal/settings";
+import { ensureTenantWebhookSigningSecret, rotateTenantWebhookSigningSecret, updatePolicyPatchSchema, updateTenantPolicy } from "@/dal/settings";
 import {
   incrementSandboxWriteCount,
   mutateTraceFlag,
@@ -139,16 +139,12 @@ export async function decideHitlCheckpointAction(
     const ctx = await requireWorkspaceContext();
     const data = await decideHitlCheckpoint(ctx, parsed.data);
 
-    // Trigger non-blocking signed HMAC webhook if an external SDK checkpoint registered callbackUrl
-    const [cpRow] = await db
-      .select({ callbackUrl: hitlCheckpoints.callbackUrl })
-      .from(hitlCheckpoints)
-      .where(eq(hitlCheckpoints.id, data.checkpoint.id))
-      .limit(1);
-
-    if (cpRow?.callbackUrl) {
-      const targetUrl = cpRow.callbackUrl;
+    // Trigger non-blocking signed HMAC webhook using per-checkpoint callbackSecret or tenant whsec_* secret
+    if (data.callbackUrl) {
+      const targetUrl = data.callbackUrl;
       const cpId = data.checkpoint.id;
+      const signingSecret =
+        data.callbackSecret || (await ensureTenantWebhookSigningSecret(ctx));
       const webhookPayload = {
         event: "hitl.checkpoint.decided",
         checkpointId: cpId,
@@ -164,6 +160,7 @@ export async function decideHitlCheckpointAction(
         await deliverSignedHitlWebhook({
           checkpointId: cpId,
           callbackUrl: targetUrl,
+          signingSecret,
           payload: webhookPayload,
         });
       });
@@ -509,6 +506,18 @@ export async function updateOrgMemberRoleAction(
 
     updateTag(`settings:${ctx.tenantKey}`);
     return { ok: true, data: { memberId: target.id, role: parsed.data.role } };
+  } catch (error) {
+    return mapActionError(error);
+  }
+}
+export async function rotateWebhookSigningSecretAction(): Promise<
+  ActionResult<{ webhookSigningSecret: string }>
+> {
+  try {
+    const ctx = await requireWorkspaceContext();
+    const webhookSigningSecret = await rotateTenantWebhookSigningSecret(ctx);
+    updateTag(`settings:${ctx.tenantKey}`);
+    return { ok: true, data: { webhookSigningSecret } };
   } catch (error) {
     return mapActionError(error);
   }
