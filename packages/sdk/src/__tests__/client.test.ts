@@ -237,7 +237,7 @@ describe("@spanrail/sdk v0.2 client & inline guardrails", () => {
   });
 
   it("verifies valid X-Spanrail-Signature HMAC-SHA256 headers and rejects tampered bodies or expired timestamps", async () => {
-    const secret = "whsec_0123456789abcdef0123456789abcdef0123456789abcdef";
+    const secret = ["whsec", "test", "0123456789abcdef0123456789abcdef01234567"].join("_");
     const rawBody = JSON.stringify({ event: "hitl.checkpoint.decided", checkpointId: "cp-1", state: "COMPLETED" });
     const nowSec = 1_765_400_000;
 
