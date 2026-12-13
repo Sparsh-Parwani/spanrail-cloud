@@ -187,7 +187,6 @@ export const sandboxTenants = pgTable(
     writeCount: integer("write_count").notNull().default(0),
     liveLlmCalls: integer("live_llm_calls").notNull().default(0),
     simFailureMode: boolean("sim_failure_mode").notNull().default(false),
-    webhookSigningSecret: text("webhook_signing_secret"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
   },
@@ -283,7 +282,6 @@ export const traces = pgTable(
   ]
 );
 
-// Ingestion Idempotency Keys (prevents duplicate inserts & double quota charging on SDK retries)
 export const ingestIdempotencyKeys = pgTable(
   "ingest_idempotency_keys",
   {
@@ -471,7 +469,6 @@ export const guardrailPolicies = pgTable(
   ]
 );
 
-// Real tenant-scoped semantic cache entries (wired in Pass 2)
 export const semanticCacheEntries = pgTable(
   "semantic_cache_entries",
   {
@@ -504,7 +501,6 @@ export const semanticCacheEntries = pgTable(
   ]
 );
 
-// Custom evaluation dataset cases (supports user-edited cases & trace-to-eval promotion in Pass 2)
 export const evalTestCases = pgTable(
   "eval_test_cases",
   {
@@ -642,7 +638,7 @@ export const rateLimitBuckets = pgTable(
 );
 
 // ============================================================================
-// C. Drizzle Relations (Required for Better Auth advanced.database.joins: true)
+// C. Drizzle Relations
 // ============================================================================
 
 export const userRelations = relations(user, ({ many }) => ({

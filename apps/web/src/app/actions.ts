@@ -25,7 +25,12 @@ import {
   type HitlCheckpointDto,
 } from "@/dal/hitl";
 import { consumeRateLimitBucket } from "@/dal/sandbox";
-import { ensureTenantWebhookSigningSecret, rotateTenantWebhookSigningSecret, updatePolicyPatchSchema, updateTenantPolicy } from "@/dal/settings";
+import {
+  ensureTenantWebhookSigningSecret,
+  rotateTenantWebhookSigningSecret,
+  updatePolicyPatchSchema,
+  updateTenantPolicy,
+} from "@/dal/settings";
 import {
   incrementSandboxWriteCount,
   mutateTraceFlag,
@@ -35,7 +40,7 @@ import {
   SimulatedFailureError,
 } from "@/dal/traces";
 import { db } from "@/db";
-import { apikey, hitlCheckpoints, member } from "@/db/schema";
+import { apikey, member } from "@/db/schema";
 import { auth } from "@/lib/auth";
 import type { GuardrailPolicyConfig } from "@/lib/guardrails";
 import {
@@ -139,7 +144,6 @@ export async function decideHitlCheckpointAction(
     const ctx = await requireWorkspaceContext();
     const data = await decideHitlCheckpoint(ctx, parsed.data);
 
-    // Trigger non-blocking signed HMAC webhook using per-checkpoint callbackSecret or tenant whsec_* secret
     if (data.callbackUrl) {
       const targetUrl = data.callbackUrl;
       const cpId = data.checkpoint.id;
@@ -168,7 +172,15 @@ export async function decideHitlCheckpointAction(
 
     updateTag(`hitl:${ctx.tenantKey}`);
     updateTag(`traces:${ctx.tenantKey}`);
-    return { ok: true, data };
+
+    // Strictly return allowlisted fields — NEVER serialize callbackUrl or callbackSecret to browser
+    return {
+      ok: true,
+      data: {
+        checkpoint: data.checkpoint,
+        resumedSpanId: data.resumedSpanId,
+      },
+    };
   } catch (error) {
     return mapActionError(error);
   }
@@ -192,6 +204,19 @@ export async function updateGuardrailPolicyAction(
     const data = await updateTenantPolicy(ctx, parsed.data);
     updateTag(`policies:${ctx.tenantKey}`);
     return { ok: true, data };
+  } catch (error) {
+    return mapActionError(error);
+  }
+}
+
+export async function rotateWebhookSigningSecretAction(): Promise<
+  ActionResult<{ webhookSigningSecret: string }>
+> {
+  try {
+    const ctx = await requireWorkspaceContext();
+    const webhookSigningSecret = await rotateTenantWebhookSigningSecret(ctx);
+    updateTag(`settings:${ctx.tenantKey}`);
+    return { ok: true, data: { webhookSigningSecret } };
   } catch (error) {
     return mapActionError(error);
   }
@@ -300,62 +325,6 @@ export async function replayIdempotencyWebhookTestAction(): Promise<
         quotaDeltaTotal: first.quotaDelta + second.quotaDelta,
       },
     };
-  } catch (error) {
-    return mapActionError(error);
-  }
-}
-
-export async function createEvalCaseAction(
-  rawInput: z.infer<typeof createEvalCaseSchema>
-): Promise<ActionResult<CustomEvalCaseDto>> {
-  const parsed = createEvalCaseSchema.safeParse(rawInput);
-  if (!parsed.success) {
-    return {
-      ok: false,
-      error: "Invalid evaluation test case.",
-      code: "VALIDATION_ERROR",
-      fieldErrors: z.flattenError(parsed.error).fieldErrors,
-    };
-  }
-  try {
-    const ctx = await requireWorkspaceContext();
-    const data = await createCustomEvalCase(ctx, parsed.data);
-    updateTag(`evals:${ctx.tenantKey}`);
-    return { ok: true, data };
-  } catch (error) {
-    return mapActionError(error);
-  }
-}
-
-export async function deleteEvalCaseAction(
-  rawInput: { caseId: string }
-): Promise<ActionResult<{ deletedId: string }>> {
-  const parsed = z.object({ caseId: z.string().uuid() }).safeParse(rawInput);
-  if (!parsed.success) {
-    return { ok: false, error: "Invalid eval test case ID.", code: "VALIDATION_ERROR" };
-  }
-  try {
-    const ctx = await requireWorkspaceContext();
-    const data = await deleteCustomEvalCase(ctx, parsed.data.caseId);
-    updateTag(`evals:${ctx.tenantKey}`);
-    return { ok: true, data };
-  } catch (error) {
-    return mapActionError(error);
-  }
-}
-
-export async function promoteTraceToEvalAction(
-  rawInput: { traceId: string }
-): Promise<ActionResult<CustomEvalCaseDto>> {
-  const parsed = z.object({ traceId: z.string().uuid() }).safeParse(rawInput);
-  if (!parsed.success) {
-    return { ok: false, error: "Invalid trace ID.", code: "VALIDATION_ERROR" };
-  }
-  try {
-    const ctx = await requireWorkspaceContext();
-    const data = await promoteTraceToEvalCase(ctx, parsed.data.traceId);
-    updateTag(`evals:${ctx.tenantKey}`);
-    return { ok: true, data };
   } catch (error) {
     return mapActionError(error);
   }
@@ -510,14 +479,58 @@ export async function updateOrgMemberRoleAction(
     return mapActionError(error);
   }
 }
-export async function rotateWebhookSigningSecretAction(): Promise<
-  ActionResult<{ webhookSigningSecret: string }>
-> {
+
+export async function createEvalCaseAction(
+  rawInput: z.infer<typeof createEvalCaseSchema>
+): Promise<ActionResult<CustomEvalCaseDto>> {
+  const parsed = createEvalCaseSchema.safeParse(rawInput);
+  if (!parsed.success) {
+    return {
+      ok: false,
+      error: "Invalid evaluation test case.",
+      code: "VALIDATION_ERROR",
+      fieldErrors: z.flattenError(parsed.error).fieldErrors,
+    };
+  }
   try {
     const ctx = await requireWorkspaceContext();
-    const webhookSigningSecret = await rotateTenantWebhookSigningSecret(ctx);
-    updateTag(`settings:${ctx.tenantKey}`);
-    return { ok: true, data: { webhookSigningSecret } };
+    const data = await createCustomEvalCase(ctx, parsed.data);
+    updateTag(`evals:${ctx.tenantKey}`);
+    return { ok: true, data };
+  } catch (error) {
+    return mapActionError(error);
+  }
+}
+
+export async function deleteEvalCaseAction(
+  rawInput: { caseId: string }
+): Promise<ActionResult<{ deletedId: string }>> {
+  const parsed = z.object({ caseId: z.string().uuid() }).safeParse(rawInput);
+  if (!parsed.success) {
+    return { ok: false, error: "Invalid eval test case ID.", code: "VALIDATION_ERROR" };
+  }
+  try {
+    const ctx = await requireWorkspaceContext();
+    const data = await deleteCustomEvalCase(ctx, parsed.data.caseId);
+    updateTag(`evals:${ctx.tenantKey}`);
+    return { ok: true, data };
+  } catch (error) {
+    return mapActionError(error);
+  }
+}
+
+export async function promoteTraceToEvalAction(
+  rawInput: { traceId: string }
+): Promise<ActionResult<CustomEvalCaseDto>> {
+  const parsed = z.object({ traceId: z.string().uuid() }).safeParse(rawInput);
+  if (!parsed.success) {
+    return { ok: false, error: "Invalid trace ID.", code: "VALIDATION_ERROR" };
+  }
+  try {
+    const ctx = await requireWorkspaceContext();
+    const data = await promoteTraceToEvalCase(ctx, parsed.data.traceId);
+    updateTag(`evals:${ctx.tenantKey}`);
+    return { ok: true, data };
   } catch (error) {
     return mapActionError(error);
   }

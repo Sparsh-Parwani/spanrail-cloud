@@ -27,7 +27,7 @@ import { authClient } from "@/lib/auth-client";
 import { formatCents, formatConfidence, formatTimestamp } from "@/lib/format";
 
 export interface SettingsInitialData {
-  webhookSigningSecret: string;
+  webhookSigningSecret: string | null;
   members: Array<{
     memberId: string;
     userId: string;
@@ -62,7 +62,9 @@ export function SettingsWorkbench({ initialData }: { initialData: SettingsInitia
   const [minConfDraft, setMinConfDraft] = useState(policy.hitlMinConfidenceBps);
   const [savingThresholds, setSavingThresholds] = useState(false);
 
-  const [webhookSecret, setWebhookSecret] = useState(initialData.webhookSigningSecret);
+  const [webhookSecret, setWebhookSecret] = useState<string | null>(
+    initialData.webhookSigningSecret
+  );
   const [copiedWebhookSecret, setCopiedWebhookSecret] = useState(false);
   const [rotatingWebhookSecret, setRotatingWebhookSecret] = useState(false);
 
@@ -350,7 +352,7 @@ export function SettingsWorkbench({ initialData }: { initialData: SettingsInitia
           </div>
         </section>
 
-        {/* Outbound HITL Webhook Signing Secret (whsec_*) */}
+        {/* Outbound HITL Webhook Signing Secret (whsec_* — hidden for viewer & approver) */}
         <section className="space-y-3 rounded-lg border border-[var(--border-whisper)] bg-[var(--bg-surface-solid)] p-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
@@ -365,7 +367,7 @@ export function SettingsWorkbench({ initialData }: { initialData: SettingsInitia
                 from <code className="font-mono text-[11px] text-[var(--ink-primary)]">@spanrail/sdk</code>.
               </p>
             </div>
-            {canEditPolicy ? (
+            {canEditPolicy && webhookSecret ? (
               <button
                 type="button"
                 disabled={rotatingWebhookSecret}
@@ -386,31 +388,37 @@ export function SettingsWorkbench({ initialData }: { initialData: SettingsInitia
               </button>
             ) : null}
           </div>
-          <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-[var(--border-whisper)] bg-[var(--bg-canvas)] px-3 py-2">
-            <code className="break-all font-mono text-[12px] text-[var(--accent-brand-text)]">
-              {webhookSecret}
-            </code>
-            <button
-              type="button"
-              onClick={async () => {
-                try {
-                  await navigator.clipboard.writeText(webhookSecret);
-                  setCopiedWebhookSecret(true);
-                  setTimeout(() => setCopiedWebhookSecret(false), 1600);
-                } catch {
-                  // Ignore
-                }
-              }}
-              className="inline-flex min-h-[32px] items-center gap-1.5 rounded bg-[var(--bg-subtle)] px-2.5 text-[11px] font-medium text-[var(--ink-primary)]"
-            >
-              {copiedWebhookSecret ? (
-                <Check className="h-3.5 w-3.5 text-[var(--status-pass)]" />
-              ) : (
-                <Copy className="h-3.5 w-3.5" />
-              )}
-              <span>{copiedWebhookSecret ? "Copied" : "Copy secret"}</span>
-            </button>
-          </div>
+          {webhookSecret ? (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-[var(--border-whisper)] bg-[var(--bg-canvas)] px-3 py-2">
+              <code className="break-all font-mono text-[12px] text-[var(--accent-brand-text)]">
+                {webhookSecret}
+              </code>
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    await navigator.clipboard.writeText(webhookSecret);
+                    setCopiedWebhookSecret(true);
+                    setTimeout(() => setCopiedWebhookSecret(false), 1600);
+                  } catch {
+                    // Ignore
+                  }
+                }}
+                className="inline-flex min-h-[32px] items-center gap-1.5 rounded bg-[var(--bg-subtle)] px-2.5 text-[11px] font-medium text-[var(--ink-primary)]"
+              >
+                {copiedWebhookSecret ? (
+                  <Check className="h-3.5 w-3.5 text-[var(--status-pass)]" />
+                ) : (
+                  <Copy className="h-3.5 w-3.5" />
+                )}
+                <span>{copiedWebhookSecret ? "Copied" : "Copy secret"}</span>
+              </button>
+            </div>
+          ) : (
+            <p className="rounded border border-[var(--border-whisper)] bg-[var(--bg-canvas)] px-3 py-2.5 text-[12px] text-[var(--ink-muted)]">
+              Owner or admin role required to view or rotate the webhook signing secret.
+            </p>
+          )}
         </section>
 
         {/* Organization API Keys (@better-auth/api-key sr_live_*) */}

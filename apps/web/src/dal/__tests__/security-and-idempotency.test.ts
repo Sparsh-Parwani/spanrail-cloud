@@ -86,6 +86,7 @@ import {
   PayloadValidationError,
   sanitizeEditedPayload,
 } from "@/dal/hitl";
+import { listOrgMembersAndKeys } from "@/dal/settings";
 import { getTraceWithSpans, groupSpansByTopologicalDepth, NotFoundError, sortSpansTopologically } from "@/dal/traces";
 import { mapProductIdToPlan, processPolarWebhookIdempotently } from "@/lib/polar";
 
@@ -480,5 +481,25 @@ describe("Pass 1–3 security, IDOR denial, atomic HITL lock, camelCase Polar & 
     // 6 built-in cases + 1 DB custom case = 7 executed cases
     const caseEvents = events.filter((e) => e.type === "case_result");
     expect(caseEvents).toHaveLength(7);
+  });
+
+  it("hides plaintext webhookSigningSecret (returns null) from viewer and approver roles", async () => {
+    const emptyChain = {
+      from: () => ({
+        innerJoin: () => ({
+          where: async () => [],
+        }),
+        where: () => ({
+          orderBy: async () => [],
+        }),
+      }),
+    };
+    dbMocks.db.select.mockReturnValueOnce(emptyChain).mockReturnValueOnce(emptyChain);
+    const viewerRes = await listOrgMembersAndKeys(viewerCtx);
+    expect(viewerRes.webhookSigningSecret).toBeNull();
+
+    dbMocks.db.select.mockReturnValueOnce(emptyChain).mockReturnValueOnce(emptyChain);
+    const approverRes = await listOrgMembersAndKeys(approverCtx);
+    expect(approverRes.webhookSigningSecret).toBeNull();
   });
 });

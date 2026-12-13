@@ -86,10 +86,22 @@ export async function rotateTenantWebhookSigningSecret(
       ? eq(guardrailPolicies.orgId, ctx.orgId)
       : eq(guardrailPolicies.sandboxId, ctx.sandboxId);
 
-  await db
+  const updated = await db
     .update(guardrailPolicies)
     .set({ webhookSigningSecret: nextSecret, updatedAt: new Date() })
-    .where(tenantFilter);
+    .where(tenantFilter)
+    .returning({ id: guardrailPolicies.id });
+
+  if (updated.length === 0) {
+    await db
+      .insert(guardrailPolicies)
+      .values({
+        orgId: ctx.kind === "org" ? ctx.orgId : null,
+        sandboxId: ctx.kind === "sandbox" ? ctx.sandboxId : null,
+        webhookSigningSecret: nextSecret,
+      })
+      .onConflictDoNothing();
+  }
 
   return nextSecret;
 }
@@ -284,8 +296,34 @@ export async function getBillingSnapshot(ctx: WorkspaceContext) {
   };
 }
 
-export async function listOrgMembersAndKeys(ctx: WorkspaceContext) {
-  const webhookSigningSecret = await ensureTenantWebhookSigningSecret(ctx);
+export async function listOrgMembersAndKeys(ctx: WorkspaceContext): Promise<{
+  webhookSigningSecret: string | null;
+  members: Array<{
+    memberId: string;
+    userId: string;
+    name: string;
+    email: string;
+    role: string;
+    createdAt: string;
+  }>;
+  apiKeys: Array<{
+    id: string;
+    name: string;
+    maskedKey: string;
+    enabled: boolean;
+    requestCount: number;
+    lastRequest: string | null;
+    expiresAt: string | null;
+    createdAt: string;
+  }>;
+}> {
+  const canViewWebhookSecret =
+    ctx.kind === "sandbox" ||
+    (ctx.kind === "org" && (ctx.role === "owner" || ctx.role === "admin"));
+
+  const webhookSigningSecret = canViewWebhookSecret
+    ? await ensureTenantWebhookSigningSecret(ctx)
+    : null;
 
   if (ctx.kind !== "org") {
     return {
