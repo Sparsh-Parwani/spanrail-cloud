@@ -13,7 +13,10 @@
 
 </div>
 
-https://user-attachments/assets/44414d0c-a543-4024-ac20-8a29744daadd
+
+
+https://github.com/user-attachments/assets/ac746ef2-c8fd-4d9a-9def-074e4b33304c
+
 
 ---
 
@@ -26,27 +29,27 @@ Production tool-calling agents fail silently on PII leaks, infinite tool loops, 
 ### Desktop (`1440×900` — Traces Ledger, Waterfall Inspector & HITL Queue)
 
 #### 1. 10,000-Row Virtualized Ledger & Slide-Over Waterfall Inspector
-<img src="https://user-attachments/assets/24693c34-ac13-4975-bb51-506f22ead292" alt="Spanrail Cloud 10,000-row virtualized trace ledger and waterfall inspector" width="100%" />
+<img src="https://github.com/user-attachments/assets/733a9de9-d4ba-4141-a8ce-e2e1c3fe3391" width="100%" />
 
 #### 2. Live HITL Approval Queue & JSON Payload Diff
-<img src="https://user-attachments/assets/5d1ff86b-eb96-41a7-9d16-c96de5d1e350" alt="Spanrail Cloud HITL approval queue and JSON payload diff editor" width="100%" />
+<img src="https://github.com/user-attachments/assets/14810291-3dad-4199-b3e6-79cdd3b11649" width="100%" />
 
 #### 3. Hybrid Prompt-Diff Evals (`v14` vs `v15`)
-<img src="https://user-attachments/assets/3b4089d5-a783-404b-a272-51332bbce762" alt="Spanrail Cloud prompt-diff evaluation suite" width="100%" />
+<img src="https://github.com/user-attachments/assets/dff3b78a-ede7-4660-8d92-ecaa63832630" width="100%" />
 
 ### Mobile (`390×844` — Native Thumb-Zone Navigation & Stacked Cards)
 
-<table>
+<table align="center">
   <tr>
     <th align="center">Mobile Traces Ledger &amp; Bottom Dock</th>
     <th align="center">Mobile HITL Approval Queue</th>
   </tr>
   <tr>
     <td align="center">
-      <img src="https://user-attachments/assets/cd81948d-7ebf-42a0-ba50-49aa95227863" alt="Spanrail Cloud mobile 390px virtualized trace cards and bottom dock" width="260" />
+      <img src="https://github.com/user-attachments/assets/a79e2f69-943d-460d-bc39-51b0aaae4188" width="50%" />
     </td>
     <td align="center">
-      <img src="https://user-attachments/assets/7f62485f-7609-4ac1-8a11-9d786a5981cc" alt="Spanrail Cloud mobile 390px HITL approval queue" width="260" />
+      <img src="https://github.com/user-attachments/assets/5ac6b21f-45b1-4a90-a75d-7d2a4b71ce90" width="50%" />
     </td>
   </tr>
 </table>
