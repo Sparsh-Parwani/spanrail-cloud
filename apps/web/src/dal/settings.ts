@@ -1,6 +1,6 @@
 import "server-only";
 import crypto from "node:crypto";
-import { desc, eq, or } from "drizzle-orm";
+import { and, desc, eq, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import { assertCapability, AuthorizationError, type WorkspaceContext } from "@/dal/context";
 import {
@@ -37,36 +37,18 @@ export async function ensureTenantWebhookSigningSecret(
       ? eq(guardrailPolicies.orgId, ctx.orgId)
       : eq(guardrailPolicies.sandboxId, ctx.sandboxId);
 
-  const [existing] = await db
-    .select({
-      id: guardrailPolicies.id,
-      webhookSigningSecret: guardrailPolicies.webhookSigningSecret,
-    })
-    .from(guardrailPolicies)
-    .where(tenantFilter)
-    .limit(1);
-
-  if (existing?.webhookSigningSecret && existing.webhookSigningSecret.startsWith("whsec_")) {
-    return existing.webhookSigningSecret;
-  }
-
   const nextSecret = generateWebhookSigningSecret();
-  if (existing) {
-    await db
-      .update(guardrailPolicies)
-      .set({ webhookSigningSecret: nextSecret, updatedAt: new Date() })
-      .where(eq(guardrailPolicies.id, existing.id));
-  } else {
-    await db
-      .insert(guardrailPolicies)
-      .values({
-        orgId: ctx.kind === "org" ? ctx.orgId : null,
-        sandboxId: ctx.kind === "sandbox" ? ctx.sandboxId : null,
-        webhookSigningSecret: nextSecret,
-      })
-      .onConflictDoNothing();
-  }
-  return nextSecret;
+  await db.insert(guardrailPolicies).values({
+    orgId: ctx.kind === "org" ? ctx.orgId : null,
+    sandboxId: ctx.kind === "sandbox" ? ctx.sandboxId : null,
+    webhookSigningSecret: nextSecret,
+  }).onConflictDoNothing();
+  await db.update(guardrailPolicies).set({ webhookSigningSecret: nextSecret, updatedAt: new Date() })
+    .where(and(tenantFilter, sql`${guardrailPolicies.webhookSigningSecret} IS NULL`));
+  const [committed] = await db.select({ secret: guardrailPolicies.webhookSigningSecret })
+    .from(guardrailPolicies).where(tenantFilter).limit(1);
+  if (!committed?.secret) throw new Error("Webhook secret initialization failed.");
+  return committed.secret;
 }
 
 export async function rotateTenantWebhookSigningSecret(
@@ -103,7 +85,10 @@ export async function rotateTenantWebhookSigningSecret(
       .onConflictDoNothing();
   }
 
-  return nextSecret;
+  const [committed] = await db.select({ secret: guardrailPolicies.webhookSigningSecret })
+    .from(guardrailPolicies).where(tenantFilter).limit(1);
+  if (!committed?.secret) throw new Error("Webhook secret rotation failed.");
+  return committed.secret;
 }
 
 export const updatePolicyPatchSchema = z.object({

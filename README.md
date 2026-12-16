@@ -58,12 +58,12 @@ Production tool-calling agents fail silently on PII leaks, infinite tool loops, 
 
 | Surface | Engineering Implementation | Route |
 | --- | --- | --- |
-| **10,000-Row Virtualized Ledger** | Zero-`Seq Scan` pushed-down Hybrid CTE (`DESC NULLS LAST`), `@tanstack/react-table` + `@tanstack/react-virtual` + `@tanstack/react-query`, `pg_trgm` GIN search, GPU-composited span waterfall drawer (`?trace=<id>`), trace-to-eval promotion, `0ms` optimistic Star/Review rollback | [`/`](https://spanrail-cloud.vercel.app) |
-| **Live HITL Approval Queue & External API** | Stateless Postgres checkpoint state machine pushed over visibility-aware SSE (`GET /api/hitl/stream`), external SDK endpoints (`POST /api/v1/hitl/checkpoints`, `GET /api/v1/hitl/checkpoints/[id]`), SSRF-safe signed `whsec_*` HMAC webhooks, WCAG 2.1.4 modifier chords (`Alt+A`/`Alt+E`/`Alt+X`, `Alt+N`), atomic optimistic version locking (`409`) | [`/hitl`](https://spanrail-cloud.vercel.app/hitl) |
+| **10,000-Row Virtualized Ledger** | Captured query-plan evidence for pushed-down Hybrid CTE (`DESC NULLS LAST`), `@tanstack/react-table` + `@tanstack/react-virtual` + `@tanstack/react-query`, `pg_trgm` GIN search, GPU-composited span waterfall drawer (`?trace=<id>`), trace-to-eval promotion, Immediate optimistic Star/Review rollback | [`/`](https://spanrail-cloud.vercel.app) |
+| **Live HITL Approval Queue & External API** | Stateless Postgres checkpoint state machine pushed over visibility-aware SSE (`GET /api/hitl/stream`), external SDK endpoints (`POST /api/v1/hitl/checkpoints`, `GET /api/v1/hitl/checkpoints/[id]`), DNS-pinned HTTPS signed `whsec_*` HMAC webhooks, WCAG 2.1.4 modifier chords (`Alt+A`/`Alt+E`/`Alt+X`, `Alt+N`), atomic optimistic version locking (`409`) | [`/hitl`](https://spanrail-cloud.vercel.app/hitl) |
 | **Hybrid Prompt-Diff Evals & CI Gate** | Side-by-side `Prompt v14` vs `Prompt v15` diff + output diff inspector, custom `eval_test_cases` dataset (`mustContain`/`mustNotContain`/PII/JSON graders), NDJSON streaming across server-capped Gemini, ephemeral BYOK, or deterministic replay, plus CI API (`POST /api/v1/evals/run`) | [`/evals`](https://spanrail-cloud.vercel.app/evals) |
 | **`@spanrail/sdk` v0.2 & OTLP GenAI** | Zero-dependency TypeScript SDK with in-process `guardTool` & `createGuardrailMiddleware` (pre-LLM Luhn PII masking, loop abort, spend cap), full Vercel AI SDK 7+ lifecycle observer, `verifyHitlWebhookSignature`, and standard OTLP/HTTP GenAI ingestion (`POST /api/v1/otlp/v1/traces`) | [`/sdk`](https://spanrail-cloud.vercel.app/sdk) |
 | **Metered Billing & Idempotency** | Atomic SQL trace quota enforcement (`402` when exhausted) with automatic monthly rollover, server-verified Polar.sh checkout (`createOrgCheckoutAction`), payer-to-org admin verification, and transactional `ON CONFLICT (webhook_id) DO NOTHING` deduplication | [`/billing`](https://spanrail-cloud.vercel.app/billing) |
-| **Policies, Semantic Cache, RBAC & Keys** | Better Auth `1.7+` organizations (`owner`, `admin`, `approver`, `viewer`) with DB-backed rate limiting, hashed `sr_live_*` API keys, rotatable `whsec_*` webhook signing secrets, wired `semantic_cache_entries`, and a `503` failure-injection switch | [`/settings`](https://spanrail-cloud.vercel.app/settings) |
+| **Policies, Exact Prompt Cache, RBAC & Keys** | Better Auth `1.7+` organizations (`owner`, `admin`, `approver`, `viewer`) with DB-backed rate limiting, hashed `sr_live_*` API keys, rotatable `whsec_*` webhook signing secrets, wired `semantic_cache_entries`, and a `503` failure-injection switch | [`/settings`](https://spanrail-cloud.vercel.app/settings) |
 
 ## Architecture
 
@@ -81,7 +81,13 @@ flowchart LR
 ## `@spanrail/sdk` v0.2 Quickstart
 
 ```bash
-pnpm add @spanrail/sdk
+git clone https://github.com/Sparsh-Parwani/spanrail-cloud.git
+cd spanrail-cloud
+pnpm install --frozen-lockfile
+pnpm --filter @spanrail/sdk build
+pnpm --filter @spanrail/sdk pack --pack-destination C:/dev/spanrail-sdk-package
+# Run from your consuming project:
+pnpm add C:/dev/spanrail-sdk-package/spanrail-sdk-0.2.0.tgz
 ```
 
 ```ts
@@ -139,3 +145,12 @@ pnpm --filter web dev
 ## Author
 
 Built by **Sparsh Parwani** · [Portfolio](https://sparshparwaniportfolio.vercel.app) · [GitHub](https://github.com/Sparsh-Parwani)
+
+
+## Remediation and isolated release checks
+
+See [the finding ledger](docs/REMEDIATION_2026-12-16.md) for all 34 audit findings and validation limits. The [product brief](PRODUCT.md) and [incumbent design system](DESIGN.md) preserve the directed simulated refund workflow.
+
+Use `apps/web/.env.test.local` with `TEST_DATABASE_URL` pointing to an isolated Neon test branch. The test harness rejects the configured application database, never falls back to it, and disables provider/OAuth/billing credentials. Run `pnpm --filter web test:integration` to apply migrations and exercise actual constraints, then `pnpm --filter web test:e2e`. Playwright starts its own guarded local server. CI requires `NEON_TEST_DATABASE_URL`, `TEST_AUTH_SECRET` and `TEST_SANDBOX_SECRET`; configure those test-only secrets before enabling the new database/browser job. These external settings are prepared, not changed here.
+
+New persistent accounts use GitHub. Legacy password sign-in remains; password registration is disabled and this portfolio does not offer email recovery. The stream concurrency cap is best-effort per server process, with durable reconnect limiting. SDK setup uses the checkout/tarball instructions in [the SDK README](packages/sdk/README.md), pending an authorized npm release. External approval records a decision; the customer's worker owns execution. Deterministic simulations never pass the real CI evaluation endpoint.

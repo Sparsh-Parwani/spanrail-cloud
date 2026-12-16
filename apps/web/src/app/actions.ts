@@ -20,6 +20,7 @@ import {
 } from "@/dal/eval-cases";
 import {
   ConflictError,
+  CheckpointExpiredError,
   decideHitlCheckpoint,
   PayloadValidationError,
   type HitlCheckpointDto,
@@ -63,7 +64,7 @@ function mapActionError(error: unknown): ActionResult<never> {
   if (error instanceof AuthorizationError) {
     return { ok: false, error: error.message, code: error.code, status: error.status };
   }
-  if (error instanceof ConflictError) {
+  if (error instanceof ConflictError || error instanceof CheckpointExpiredError) {
     return { ok: false, error: error.message, code: error.code, status: error.status };
   }
   if (error instanceof PayloadValidationError) {
@@ -129,7 +130,7 @@ const decideHitlSchema = z.object({
 
 export async function decideHitlCheckpointAction(
   rawInput: z.infer<typeof decideHitlSchema>
-): Promise<ActionResult<{ checkpoint: HitlCheckpointDto; resumedSpanId: string }>> {
+): Promise<ActionResult<{ checkpoint: HitlCheckpointDto; resumedSpanId: string | null }>> {
   const parsed = decideHitlSchema.safeParse(rawInput);
   if (!parsed.success) {
     return {

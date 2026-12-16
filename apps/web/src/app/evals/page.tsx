@@ -17,7 +17,7 @@ export default async function EvalsPage() {
 
   return (
     <AppShell initialShell={shellData}>
-      <EvalsWorkbench initialRuns={initialRuns} initialCustomCases={customCases} />
+      <EvalsWorkbench key={JSON.stringify([initialRuns.map((run) => run.id), customCases.map((item) => item.id)])} initialRuns={initialRuns} initialCustomCases={customCases} />
     </AppShell>
   );
 }

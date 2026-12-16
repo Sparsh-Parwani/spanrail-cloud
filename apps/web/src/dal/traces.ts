@@ -348,10 +348,35 @@ export async function incrementSandboxWriteCount(sandboxId: string, delta = 1): 
   }
 }
 
+export async function reserveOrgTraceQuota(
+  tx: Parameters<Parameters<typeof db.transaction>[0]>[0], orgId: string, count: number
+) {
+        const meterUpdated = await tx
+          .update(orgBillingMeters)
+          .set({
+            periodStart: sql`CASE WHEN ${orgBillingMeters.periodEnd} <= now() THEN now() ELSE ${orgBillingMeters.periodStart} END`,
+            periodEnd: sql`CASE WHEN ${orgBillingMeters.periodEnd} <= now() THEN now() + interval '30 days' ELSE ${orgBillingMeters.periodEnd} END`,
+            tracesUsedPeriod: sql`CASE WHEN ${orgBillingMeters.periodEnd} <= now() THEN ${count} ELSE ${orgBillingMeters.tracesUsedPeriod} + ${count} END`,
+            updatedAt: new Date(),
+          })
+          .where(
+            and(
+              eq(orgBillingMeters.orgId, orgId),
+              sql`(CASE WHEN ${orgBillingMeters.periodEnd} <= now() THEN ${count} ELSE ${orgBillingMeters.tracesUsedPeriod} + ${count} END) <= ${orgBillingMeters.monthlyTraceLimit}`
+            )
+          )
+          .returning({ orgId: orgBillingMeters.orgId });
+
+        if (meterUpdated.length === 0) {
+          throw new QuotaExceededError();
+        }
+}
+
 export async function ingestTraceBatch(params: {
   target: { kind: "org"; orgId: string } | { kind: "sandbox"; sandboxId: string };
   rawPayload: unknown;
   idempotencyKey?: string | null;
+  incremental?: boolean;
 }): Promise<{
   insertedCount: number;
   deduplicated: boolean;
@@ -451,6 +476,7 @@ export async function ingestTraceBatch(params: {
       idemRecordId = claimed[0]!.id;
     }
 
+    let newTraceCount = 0;
     const traceIds: string[] = [];
     const externalTraceIds: string[] = [];
 
@@ -483,8 +509,52 @@ export async function ingestTraceBatch(params: {
         .onConflictDoNothing()
         .returning({ id: traces.id, externalTraceId: traces.externalTraceId });
 
-      const insertedTrace = inserted[0];
-      if (!insertedTrace) {
+      let insertedTrace = inserted[0];
+      if (insertedTrace) newTraceCount += 1;
+      if (!insertedTrace && params.incremental) {
+        const [existing] = await tx.select({ id: traces.id, externalTraceId: traces.externalTraceId })
+          .from(traces).where(and(
+            params.target.kind === "org" ? eq(traces.orgId, params.target.orgId) : eq(traces.sandboxId, params.target.sandboxId),
+            eq(traces.isFixtureBase, false), eq(traces.externalTraceId, item.externalTraceId)
+          )).limit(1).for("update");
+        insertedTrace = existing;
+      }
+      if (!insertedTrace) continue;
+      if (params.incremental) {
+        await tx.select({ id: traces.id }).from(traces).where(eq(traces.id, insertedTrace.id)).for("update");
+        for (const source of item.spans) {
+          if (!source.id) throw new Error("Incremental spans require stable source identity.");
+          await tx.insert(spans).values({
+            traceId: insertedTrace.id, sourceSpanId: source.id,
+            sourceParentSpanId: source.parentSpanId ?? null, parentSpanId: null,
+            name: source.name, kind: source.kind, status: source.status,
+            startOffsetMs: source.startOffsetMs, durationMs: source.durationMs,
+            tokensIn: source.tokensIn, tokensOut: source.tokensOut, costMicrocents: source.costMicrocents,
+            attributesJson: source.attributes,
+            createdAt: new Date(item.startedAt.getTime() + source.startOffsetMs),
+          }).onConflictDoNothing({ target: [spans.traceId, spans.sourceSpanId] });
+        }
+        // Reconcile late parents within the same trace; source IDs cannot link tenants.
+        await tx.execute(sql`UPDATE spans child SET parent_span_id = parent.id
+          FROM spans parent WHERE child.trace_id = ${insertedTrace.id}::uuid
+          AND parent.trace_id = child.trace_id AND parent.source_span_id = child.source_parent_span_id
+          AND child.id <> parent.id`);
+        await tx.execute(sql`WITH totals AS (
+          SELECT min(created_at) AS started_at,
+            max(created_at + duration_ms * interval '1 millisecond') AS ended_at,
+            sum(tokens_in)::integer AS tokens_in, sum(tokens_out)::integer AS tokens_out,
+            sum(cost_microcents)::integer AS cost, bool_or(status = 'error') AS has_error
+          FROM spans WHERE trace_id = ${insertedTrace.id}::uuid
+        ) UPDATE traces SET started_at = totals.started_at,
+          latency_ms = greatest(1, extract(epoch FROM (totals.ended_at - totals.started_at)) * 1000)::integer,
+          tokens_in = totals.tokens_in, tokens_out = totals.tokens_out, cost_microcents = totals.cost,
+          status = CASE WHEN totals.has_error THEN 'error' ELSE ${item.status} END
+          FROM totals WHERE traces.id = ${insertedTrace.id}::uuid`);
+        await tx.execute(sql`UPDATE spans SET start_offset_ms = greatest(0,
+          extract(epoch FROM (spans.created_at - traces.started_at)) * 1000)::integer
+          FROM traces WHERE spans.trace_id = traces.id AND traces.id = ${insertedTrace.id}::uuid`);
+        traceIds.push(insertedTrace.id);
+        externalTraceIds.push(insertedTrace.externalTraceId);
         continue;
       }
 
@@ -542,29 +612,11 @@ export async function ingestTraceBatch(params: {
       }
     }
 
-    const actualInserted = traceIds.length;
+    const actualInserted = newTraceCount;
 
     if (actualInserted > 0) {
       if (params.target.kind === "org") {
-        const meterUpdated = await tx
-          .update(orgBillingMeters)
-          .set({
-            periodStart: sql`CASE WHEN ${orgBillingMeters.periodEnd} <= now() THEN now() ELSE ${orgBillingMeters.periodStart} END`,
-            periodEnd: sql`CASE WHEN ${orgBillingMeters.periodEnd} <= now() THEN now() + interval '30 days' ELSE ${orgBillingMeters.periodEnd} END`,
-            tracesUsedPeriod: sql`CASE WHEN ${orgBillingMeters.periodEnd} <= now() THEN ${actualInserted} ELSE ${orgBillingMeters.tracesUsedPeriod} + ${actualInserted} END`,
-            updatedAt: new Date(),
-          })
-          .where(
-            and(
-              eq(orgBillingMeters.orgId, params.target.orgId),
-              sql`(CASE WHEN ${orgBillingMeters.periodEnd} <= now() THEN ${actualInserted} ELSE ${orgBillingMeters.tracesUsedPeriod} + ${actualInserted} END) <= ${orgBillingMeters.monthlyTraceLimit}`
-            )
-          )
-          .returning({ orgId: orgBillingMeters.orgId });
-
-        if (meterUpdated.length === 0) {
-          throw new QuotaExceededError();
-        }
+        await reserveOrgTraceQuota(tx, params.target.orgId, actualInserted);
       } else {
         const sbUpdated = await tx
           .update(sandboxTenants)
@@ -601,6 +653,7 @@ export async function ingestTraceBatch(params: {
 
     return {
       deduplicated: false,
+      newTraceCount,
       traceIds,
       externalTraceIds,
       redactionsApplied,
@@ -609,7 +662,7 @@ export async function ingestTraceBatch(params: {
   });
 
   let polarExternalCustomerId: string | null = null;
-  if (params.target.kind === "org" && !txResult.deduplicated && txResult.traceIds.length > 0) {
+  if (params.target.kind === "org" && !txResult.deduplicated && (txResult.newTraceCount ?? 0) > 0) {
     const [ownerRow] = await db
       .select({ userId: member.userId })
       .from(member)
@@ -619,7 +672,7 @@ export async function ingestTraceBatch(params: {
   }
 
   return {
-    insertedCount: txResult.deduplicated ? 0 : txResult.traceIds.length,
+    insertedCount: txResult.deduplicated ? 0 : (txResult.newTraceCount ?? 0),
     deduplicated: txResult.deduplicated,
     traceIds: txResult.traceIds,
     externalTraceIds: txResult.externalTraceIds,

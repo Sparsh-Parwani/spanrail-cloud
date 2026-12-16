@@ -22,6 +22,20 @@
       "when": 1797193908846,
       "tag": "0002_sleepy_tattoo",
       "breakpoints": true
+    },
+    {
+      "idx": 3,
+      "version": "7",
+      "when": 1797419114967,
+      "tag": "0003_fresh_titanium_man",
+      "breakpoints": true
+    },
+    {
+      "idx": 4,
+      "version": "7",
+      "when": 1797419494358,
+      "tag": "0004_curved_skullbuster",
+      "breakpoints": true
     }
   ]
 }

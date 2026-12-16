@@ -1,5 +1,6 @@
 "use client";
 
+import { invokeAction } from "@/lib/action-transport";
 import { Dialog } from "@base-ui/react/dialog";
 import {
   useInfiniteQuery,
@@ -26,6 +27,7 @@ import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { toast } from "sonner";
 import { toggleTraceFlagAction } from "@/app/actions";
+import { RefundStory } from "@/components/refund-story";
 import { TraceWaterfallInspector } from "@/components/trace-waterfall-inspector";
 import { useWorkspaceLive } from "@/components/workspace-live-context";
 import type { TraceRowDto, TracesPageDto } from "@/dal/traces";
@@ -38,6 +40,7 @@ import {
   getStatusBadgeStyle,
   isTypingElement,
 } from "@/lib/format";
+import { workspaceCacheScope } from "@/lib/workspace-cache";
 import { useBreakpoint } from "@/lib/use-breakpoint";
 
 interface InitialFilterState {
@@ -72,7 +75,7 @@ const GUARDRAIL_OPTIONS = [
   { value: "all", label: "All guardrails" },
   { value: "pii_redacted", label: "PII redacted" },
   { value: "hitl_pause", label: "HITL pause" },
-  { value: "semantic_cache", label: "Semantic cache" },
+  { value: "semantic_cache", label: "Exact prompt cache" },
   { value: "loop_broken", label: "Loop broken" },
   { value: "spend_gate", label: "Spend gate" },
 ] as const;
@@ -100,19 +103,26 @@ export function TracesLedger({
   const tier = useBreakpoint();
   const { pendingCount, shell } = useWorkspaceLive();
 
+  const scope = workspaceCacheScope(shell.workspace);
+
   const canAnnotate =
     shell.workspace.kind === "sandbox" || shell.workspace.role !== "viewer";
 
-  const activeStatus = searchParams.get("status") ?? initialFilters.status;
-  const activeService = searchParams.get("service") ?? initialFilters.service;
-  const activeGuardrail = searchParams.get("guardrail") ?? initialFilters.guardrail;
-  const activeEnv = searchParams.get("env") ?? initialFilters.env;
-  const activeSort = searchParams.get("sort") ?? initialFilters.sort;
-  const activeDir = searchParams.get("dir") ?? initialFilters.dir;
-  const activeQuery = searchParams.get("q") ?? initialFilters.q;
-  const selectedTraceId = searchParams.get("trace") ?? initialFilters.traceId;
+  const activeStatus = searchParams.get("status") ?? "all";
+  const activeService = searchParams.get("service") ?? "all";
+  const activeGuardrail = searchParams.get("guardrail") ?? "all";
+  const activeEnv = searchParams.get("env") ?? "all";
+  const activeSort = searchParams.get("sort") ?? "started_at";
+  const activeDir = searchParams.get("dir") ?? "desc";
+  const activeQuery = searchParams.get("q") ?? "";
+  const selectedTraceId = searchParams.get("trace");
 
   const [searchDraft, setSearchDraft] = useState(activeQuery);
+  const [syncedQuery, setSyncedQuery] = useState(activeQuery);
+  if (syncedQuery !== activeQuery) {
+    setSyncedQuery(activeQuery);
+    setSearchDraft(activeQuery);
+  }
   const [mobileFilterOpen, setMobileFilterOpen] = useState(false);
   const [activeRowIndex, setActiveRowIndex] = useState(0);
   const [showJumpTop, setShowJumpTop] = useState(false);
@@ -140,6 +150,7 @@ export function TracesLedger({
   useEffect(() => {
     if (!searchDirtyRef.current) return;
     const handle = setTimeout(() => {
+      searchDirtyRef.current = false;
       updateUrlParams({ q: searchDraft.trim() || null });
     }, 200);
     return () => clearTimeout(handle);
@@ -157,6 +168,7 @@ export function TracesLedger({
   const queryKey = useMemo(
     () => [
       "traces",
+      scope,
       {
         q: activeQuery,
         status: activeStatus,
@@ -167,7 +179,7 @@ export function TracesLedger({
         dir: activeDir,
       },
     ],
-    [activeQuery, activeStatus, activeService, activeGuardrail, activeEnv, activeSort, activeDir]
+    [scope, activeQuery, activeStatus, activeService, activeGuardrail, activeEnv, activeSort, activeDir]
   );
 
   const {
@@ -175,7 +187,7 @@ export function TracesLedger({
     fetchNextPage,
     hasNextPage,
     isFetchingNextPage,
-    isFetching,
+    isFetching, isPending, isError, isFetchNextPageError, refetch,
   } = useInfiniteQuery<
     TracesPageDto,
     Error,
@@ -188,7 +200,7 @@ export function TracesLedger({
     initialData: filtersMatchInitial
       ? { pages: [initialPage], pageParams: [undefined] }
       : undefined,
-    queryFn: async ({ pageParam }) => {
+    queryFn: async ({ pageParam, signal }) => {
       const sp = new URLSearchParams();
       sp.set("limit", "100");
       if (pageParam) sp.set("cursor", pageParam);
@@ -200,7 +212,7 @@ export function TracesLedger({
       if (activeSort !== "started_at") sp.set("sort", activeSort);
       if (activeDir !== "desc") sp.set("dir", activeDir);
 
-      const res = await fetch(`/api/v1/traces?${sp.toString()}`);
+      const res = await fetch(`/api/v1/traces?${sp.toString()}`, { signal });
       if (!res.ok) {
         throw new Error(`HTTP ${res.status}`);
       }
@@ -277,15 +289,15 @@ export function TracesLedger({
 
       async function runAttempt(): Promise<void> {
         const previousLedger = queryClient.getQueriesData<InfiniteData<TracesPageDto>>({
-          queryKey: ["traces"],
+          queryKey: ["traces", scope],
         });
         const previousInspector = queryClient.getQueryData<{
           trace: TraceRowDto;
           spans: unknown[];
-        }>(["trace-spans", traceId]);
+        }>(["trace-spans", scope, traceId]);
 
         queryClient.setQueriesData<InfiniteData<TracesPageDto>>(
-          { queryKey: ["traces"] },
+          { queryKey: ["traces", scope] },
           (old) => {
             if (!old) return old;
             return {
@@ -301,18 +313,24 @@ export function TracesLedger({
         );
 
         queryClient.setQueryData<{ trace: TraceRowDto; spans: unknown[] }>(
-          ["trace-spans", traceId],
+          ["trace-spans", scope, traceId],
           (old) => (old ? { ...old, trace: { ...old.trace, [field]: nextValue } } : old)
         );
 
-        const res = await toggleTraceFlagAction({ traceId, field, value: nextValue });
+        const res = await invokeAction(() => toggleTraceFlagAction({ traceId, field, value: nextValue }));
 
         if (!res.ok) {
+          if (res.code === "TRANSPORT_UNKNOWN") {
+            await queryClient.invalidateQueries({ queryKey: ["traces", scope] });
+            await queryClient.invalidateQueries({ queryKey: ["trace-spans", scope, traceId] });
+            toast.error(res.error);
+            return;
+          }
           for (const [key, snapshot] of previousLedger) {
             queryClient.setQueryData(key, snapshot);
           }
           if (previousInspector) {
-            queryClient.setQueryData(["trace-spans", traceId], previousInspector);
+            queryClient.setQueryData(["trace-spans", scope, traceId], previousInspector);
           }
 
           setRollbackFlashTraceId(traceId);
@@ -334,12 +352,14 @@ export function TracesLedger({
 
       await runAttempt();
     },
-    [canAnnotate, queryClient]
+    [canAnnotate, queryClient, scope]
   );
 
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.metaKey || event.ctrlKey || event.altKey) return;
+      if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return;
+      if (!(event.target instanceof HTMLElement) || !scrollParentRef.current?.contains(event.target)) return;
+      if (event.target.closest("a,button,input,textarea,select,[role=button],[role=switch]")) return;
       if (isTypingElement(event.target)) return;
       if (tableRows.length === 0) return;
 
@@ -383,7 +403,8 @@ export function TracesLedger({
   return (
     <div className="flex min-h-0 flex-1 overflow-hidden">
       <div className="flex min-w-0 flex-1 flex-col overflow-hidden">
-        <div className="shrink-0 border-b border-[var(--border-whisper)] bg-[var(--bg-canvas)] px-3 py-3 md:px-4">
+        <div className="max-h-[48dvh] shrink-0 overflow-y-auto border-b border-[var(--border-whisper)] bg-[var(--bg-canvas)] px-3 py-3 md:max-h-none md:overflow-visible md:px-4">
+          <RefundStory />
           <div className="flex flex-wrap items-baseline justify-between gap-2">
             <h1 className="text-[clamp(1.25rem,1.5vw,1.5rem)] font-semibold tracking-[-0.02em] text-[var(--ink-primary)]">
               Agent traces
@@ -559,9 +580,11 @@ export function TracesLedger({
           </div>
         </div>
 
+        <div className="flex min-h-0 flex-1 flex-col overflow-x-auto">
+        <div className={tier === "desktop" ? "flex min-h-0 min-w-[1060px] flex-1 flex-col" : "flex min-h-0 flex-1 flex-col"}>
         {tier === "desktop" ? (
           <div
-            role="row"
+            aria-hidden="true"
             className="grid shrink-0 grid-cols-[152px_124px_minmax(130px,1fr)_96px_116px_80px_84px_88px_78px_36px] items-center gap-2 border-b border-[var(--border-whisper)] bg-[var(--bg-surface-solid)] px-4 py-2 text-[11px] font-medium text-[var(--ink-muted)]"
           >
             <span>Trace ID</span>
@@ -577,7 +600,7 @@ export function TracesLedger({
           </div>
         ) : tier === "tablet" ? (
           <div
-            role="row"
+            aria-hidden="true"
             className="grid shrink-0 grid-cols-[minmax(180px,1.5fr)_96px_112px_78px_82px] items-center gap-2 border-b border-[var(--border-whisper)] bg-[var(--bg-surface-solid)] px-3 py-2 text-[11px] font-medium text-[var(--ink-muted)]"
           >
             <span>Service / Trace</span>
@@ -591,10 +614,13 @@ export function TracesLedger({
         <div
           ref={scrollParentRef}
           className="relative min-h-0 flex-1 overflow-y-auto overflow-x-hidden bg-[var(--bg-canvas)]"
-          role="region"
+          role="list"
+          tabIndex={0}
           aria-label="Virtualized traces ledger"
         >
-          {tableRows.length === 0 ? (
+          {isPending ? <p role="status" className="p-6 text-[var(--ink-secondary)]">Loading traces…</p> : isError && !data ? (
+            <div role="alert" className="p-6 text-[var(--ink-secondary)]">Traces could not be loaded. <button type="button" onClick={() => void refetch()} className="min-h-11 underline">Retry</button></div>
+          ) : tableRows.length === 0 ? (
             <div className="flex flex-col items-center justify-center gap-3 px-4 py-16 text-center">
               <p className="text-[14px] font-medium text-[var(--ink-primary)]">
                 No traces match the active filters
@@ -652,6 +678,9 @@ export function TracesLedger({
                   return (
                     <div
                       key={row.id}
+                    role="listitem"
+                    aria-posinset={virtualRow.index + 1}
+                    aria-setsize={hasNextPage ? -1 : tableRows.length}
                       style={{
                         position: "absolute",
                         top: 0,
@@ -724,6 +753,9 @@ export function TracesLedger({
                   return (
                     <div
                       key={row.id}
+                    role="listitem"
+                    aria-posinset={virtualRow.index + 1}
+                    aria-setsize={hasNextPage ? -1 : tableRows.length}
                       style={{
                         position: "absolute",
                         top: 0,
@@ -774,6 +806,9 @@ export function TracesLedger({
                 return (
                   <div
                     key={row.id}
+                    role="listitem"
+                    aria-posinset={virtualRow.index + 1}
+                    aria-setsize={hasNextPage ? -1 : tableRows.length}
                     style={{
                       position: "absolute",
                       top: 0,
@@ -786,6 +821,7 @@ export function TracesLedger({
                   >
                     <button
                       type="button"
+                      aria-label={`Inspect trace ${trace.externalTraceId}, service ${trace.serviceName}, model ${trace.model}, status ${statusBadge.label}, guardrail ${guardrailLabel ?? "none"}, latency ${formatLatency(trace.latencyMs)}, cost ${formatMicrocents(trace.costMicrocents)}`}
                       onClick={() => {
                         setActiveRowIndex(virtualRow.index);
                         updateUrlParams({ trace: trace.id });
@@ -860,6 +896,7 @@ export function TracesLedger({
             </div>
           )}
 
+          {isFetchNextPageError ? <p role="alert" className="p-4">More traces could not be loaded. <button type="button" onClick={() => void fetchNextPage()} className="min-h-11 underline">Retry next page</button></p> : null}
           {isFetchingNextPage ? (
             <div className="flex items-center justify-center gap-2 py-4 font-mono text-[12px] text-[var(--ink-secondary)]">
               <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent-brand-text)]" />
@@ -880,6 +917,7 @@ export function TracesLedger({
         </div>
       </div>
 
+      </div></div>
       <TraceWaterfallInspector
         traceId={selectedTraceId}
         onClose={() => updateUrlParams({ trace: null })}

@@ -12,6 +12,7 @@ vi.mock("next/headers", () => ({
 vi.mock("next/navigation", () => ({
   redirect: vi.fn(),
 }));
+vi.mock("ai", () => ({ generateText: vi.fn() }));
 
 const dbMocks = vi.hoisted(() => {
   const seenWebhooks = new Set<string>();
@@ -44,9 +45,9 @@ const dbMocks = vi.hoisted(() => {
       })),
     })),
     update: vi.fn(() => ({
-      set: vi.fn(() => ({
+      set: vi.fn((values: Record<string, unknown> = {}) => ({
         where: vi.fn(() => ({
-          returning: vi.fn(async () => [{ id: "sb-1" }]),
+          returning: vi.fn(async (): Promise<Record<string, unknown>[]> => [{ id: "sb-1", ...values }]),
         })),
       })),
     })),
@@ -59,7 +60,8 @@ const dbMocks = vi.hoisted(() => {
     db: {
       transaction: vi.fn(async (cb: (tx: typeof mockTx) => Promise<unknown>) => cb(mockTx)),
       select: vi.fn(),
-      update: vi.fn(),
+      execute: vi.fn(async () => []),
+      update: vi.fn(() => ({ set: () => ({ where: async () => [] }) })),
       insert: vi.fn(),
     },
   };
@@ -80,8 +82,10 @@ vi.mock("@/lib/auth", () => ({
 
 import { assertCapability, AuthorizationError, type WorkspaceContext } from "@/dal/context";
 import { executePromptDiffEval, gradeResponse } from "@/dal/evals";
+import { generateText } from "ai";
 import {
   ConflictError,
+  CheckpointExpiredError,
   decideHitlCheckpoint,
   PayloadValidationError,
   sanitizeEditedPayload,
@@ -123,6 +127,61 @@ describe("Pass 1–3 security, IDOR denial, atomic HITL lock, camelCase Polar & 
     vi.clearAllMocks();
     dbMocks.seenWebhooks.clear();
     dbMocks.selectQueue.length = 0;
+  });
+
+  it("cannot complete a real CI evaluation without a provider", async () => {
+    vi.stubEnv("GOOGLE_GENERATIVE_AI_API_KEY", "");
+    const events: Record<string, unknown>[] = [];
+    const run = await executePromptDiffEval(approverCtx, {
+      name: "Outage gate", baselinePromptVersion: "v1", candidatePromptVersion: "v2",
+      baselinePrompt: "Process refunds quickly", candidatePrompt: "redact json requires_hitl 50000",
+      mode: "auto", includeCustomCases: false,
+    }, (event) => events.push(event), undefined, { requireProvider: true });
+    expect(run).toBeNull();
+    expect(events).toEqual([expect.objectContaining({ type: "error", code: "PROVIDER_UNAVAILABLE" })]);
+    expect(dbMocks.db.transaction).not.toHaveBeenCalled();
+    vi.unstubAllEnvs();
+  });
+
+  it("does not replay or save passing results after a provider outage", async () => {
+    vi.mocked(generateText).mockRejectedValueOnce(new Error("provider offline"));
+    const events: Record<string, unknown>[] = [];
+    const run = await executePromptDiffEval(approverCtx, {
+      name: "Outage gate", baselinePromptVersion: "v1", candidatePromptVersion: "v2",
+      baselinePrompt: "Process refunds quickly", candidatePrompt: "redact json requires_hitl 50000",
+      mode: "byok", byok: { provider: "openai", apiKey: "test-provider-key" }, includeCustomCases: false,
+    }, (event) => events.push(event), undefined, { requireProvider: true });
+    expect(run).toBeNull();
+    expect(events.some((event) => event.type === "error")).toBe(true);
+    expect(events.some((event) => event.type === "run_completed")).toBe(false);
+    expect(dbMocks.db.transaction).not.toHaveBeenCalled();
+  });
+
+  it("rejects an expired checkpoint before any execution writes", async () => {
+    const policyChain = { from: () => ({ where: () => ({ limit: async () => [{ simFailureMode: false }] }) }) };
+    dbMocks.db.select.mockReturnValue(policyChain);
+    dbMocks.selectQueue.push([{ id: "expired", state: "EXPIRED", version: 2 }]);
+    await expect(decideHitlCheckpoint(approverCtx, {
+      checkpointId: "expired", expectedVersion: 1, decision: "approve",
+    })).rejects.toBeInstanceOf(CheckpointExpiredError);
+    expect(dbMocks.mockTx.insert).not.toHaveBeenCalled();
+  });
+
+  it("records an SDK approval without inventing execution, usage or settlement", async () => {
+    const now = new Date();
+    dbMocks.db.select.mockReturnValue({ from: () => ({ where: () => ({ limit: async () => [{ simFailureMode: false }] }) }) });
+    const cp = { id: "sdk-cp", traceId: "sdk-trace", sourceKind: "sdk", state: "PENDING_APPROVAL", version: 1,
+      proposedPayload: { amount_cents: 142000 }, createdAt: now, updatedAt: now, decidedAt: null, expiresAt: null };
+    dbMocks.selectQueue.push([cp], [{ id: "sdk-trace", latencyMs: 10, tokensOut: 0 }]);
+    dbMocks.mockTx.update.mockImplementationOnce(() => ({ set: vi.fn((values: Record<string, unknown> = {}) => ({ where: vi.fn(() => ({
+      returning: vi.fn(async (): Promise<Record<string, unknown>[]> => [{ ...cp, ...values, version: 2 }]),
+    })) })) }));
+    const result = await decideHitlCheckpoint(approverCtx, { checkpointId: cp.id, expectedVersion: 1, decision: "approve" });
+    expect(result.checkpoint.state).toBe("APPROVED");
+    expect(result.checkpoint.executionResult).toBeNull();
+    expect(result.resumedSpanId).toBeNull();
+    expect(dbMocks.mockTx.insert).not.toHaveBeenCalled();
+    expect(dbMocks.mockTx.update).toHaveBeenCalledTimes(1);
   });
 
   it("throws 403 AuthorizationError when viewer attempts HITL approval or API key creation", () => {

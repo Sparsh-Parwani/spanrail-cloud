@@ -1,7 +1,7 @@
 "use client";
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { domMax, LazyMotion } from "framer-motion";
+import { domMax, LazyMotion, MotionConfig } from "framer-motion";
 import { useState } from "react";
 import { Toaster } from "sonner";
 import { useBreakpoint } from "@/lib/use-breakpoint";
@@ -45,10 +45,12 @@ export function Providers({ children }: { children: React.ReactNode }) {
 
   return (
     <QueryClientProvider client={queryClient}>
+      <MotionConfig reducedMotion="user">
       <LazyMotion features={domMax} strict>
         {children}
         <ResponsiveToaster />
       </LazyMotion>
+      </MotionConfig>
     </QueryClientProvider>
   );
 }

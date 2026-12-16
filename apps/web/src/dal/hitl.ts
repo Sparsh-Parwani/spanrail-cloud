@@ -1,6 +1,6 @@
 import "server-only";
 import crypto from "node:crypto";
-import { and, eq, gt, or, sql } from "drizzle-orm";
+import { and, eq, gt, sql } from "drizzle-orm";
 import { assertCapability, AuthorizationError, type WorkspaceContext } from "@/dal/context";
 import {
   getTenantPolicy,
@@ -25,6 +25,14 @@ export class ConflictError extends Error {
   }
 }
 
+export class CheckpointExpiredError extends Error {
+  readonly status = 409;
+  readonly code = "CHECKPOINT_EXPIRED";
+  constructor() {
+    super("Checkpoint expired. This action can no longer be approved.");
+  }
+}
+
 export class PayloadValidationError extends Error {
   readonly status = 400;
   readonly code = "INVALID_PAYLOAD";
@@ -37,6 +45,7 @@ export class PayloadValidationError extends Error {
 export interface HitlCheckpointDto {
   id: string;
   seq: number;
+  changeSeq: number;
   traceId: string;
   spanId: string | null;
   sourceKind: string;
@@ -56,6 +65,7 @@ export interface HitlCheckpointDto {
   createdAt: string;
   updatedAt: string;
   decidedAt: string | null;
+  expiresAt: string | null;
 }
 
 export function sanitizeEditedPayload(
@@ -105,6 +115,7 @@ function mapCheckpointRow(row: typeof hitlCheckpoints.$inferSelect): HitlCheckpo
   return {
     id: row.id,
     seq: Number(row.seq),
+    changeSeq: Number(row.changeSeq),
     traceId: row.traceId,
     spanId: row.spanId,
     sourceKind: row.sourceKind,
@@ -124,6 +135,7 @@ function mapCheckpointRow(row: typeof hitlCheckpoints.$inferSelect): HitlCheckpo
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
     decidedAt: row.decidedAt ? row.decidedAt.toISOString() : null,
+    expiresAt: row.expiresAt ? row.expiresAt.toISOString() : null,
   };
 }
 
@@ -133,6 +145,7 @@ export async function listHitlCheckpoints(
 ): Promise<HitlCheckpointDto[]> {
   assertCapability(ctx, "hitl:read");
   if (ctx.kind === "readonly_preview") return [];
+  await expireHitlCheckpoints(ctx);
 
   const limit = Math.max(1, Math.min(100, options?.limit ?? 50));
   const tenantFilter =
@@ -162,18 +175,16 @@ export async function listHitlCheckpoints(
 
 export async function getHitlCheckpointsDelta(
   ctx: WorkspaceContext,
-  afterSeq: number,
-  afterUpdatedAtMs: number
+  afterSeq: number
 ): Promise<HitlCheckpointDto[]> {
   assertCapability(ctx, "hitl:read");
   if (ctx.kind === "readonly_preview") return [];
+  await expireHitlCheckpoints(ctx);
 
   const tenantFilter =
     ctx.kind === "org"
       ? eq(hitlCheckpoints.orgId, ctx.orgId)
       : eq(hitlCheckpoints.sandboxId, ctx.sandboxId);
-
-  const sinceDate = new Date(Math.max(0, afterUpdatedAtMs));
 
   const rows = await db
     .select()
@@ -181,16 +192,29 @@ export async function getHitlCheckpointsDelta(
     .where(
       and(
         tenantFilter,
-        or(gt(hitlCheckpoints.seq, afterSeq), gt(hitlCheckpoints.updatedAt, sinceDate))
+        gt(hitlCheckpoints.changeSeq, afterSeq)
       )
     )
     .orderBy(
-      sql`${hitlCheckpoints.updatedAt} DESC NULLS LAST`,
-      sql`${hitlCheckpoints.seq} DESC NULLS LAST`
+      sql`${hitlCheckpoints.changeSeq} ASC`
     )
     .limit(50);
 
   return rows.map(mapCheckpointRow);
+}
+
+export async function expireHitlCheckpoints(ctx: WorkspaceContext) {
+  if (ctx.kind === "readonly_preview") return;
+  // Lock the entire candidate set before the per-tenant sequence trigger runs.
+  // Skip an operator's locked row so expiry never waits on a row while holding
+  // that operator's tenant sequence lock. A later poll reconciles skipped rows.
+  const tenantFilter = ctx.kind === "org" ? eq(hitlCheckpoints.orgId, ctx.orgId) : eq(hitlCheckpoints.sandboxId, ctx.sandboxId);
+  await db.execute(sql`WITH expired AS MATERIALIZED (
+    SELECT id FROM ${hitlCheckpoints} WHERE ${tenantFilter}
+      AND state = 'PENDING_APPROVAL' AND expires_at <= clock_timestamp()
+    FOR UPDATE SKIP LOCKED
+  ) UPDATE ${hitlCheckpoints} SET state = 'EXPIRED', updated_at = clock_timestamp(),
+    version = version + 1 FROM expired WHERE ${hitlCheckpoints.id} = expired.id`);
 }
 
 export async function decideHitlCheckpoint(
@@ -204,7 +228,7 @@ export async function decideHitlCheckpoint(
   }
 ): Promise<{
   checkpoint: HitlCheckpointDto;
-  resumedSpanId: string;
+  resumedSpanId: string | null;
   callbackUrl: string | null;
   callbackSecret: string | null;
 }> {
@@ -213,6 +237,7 @@ export async function decideHitlCheckpoint(
     throw new AuthorizationError("Read-only preview cannot decide HITL checkpoints.", 403);
   }
   await maybeTriggerSimulatedFailure(ctx);
+  await expireHitlCheckpoints(ctx);
 
   const tenantFilter =
     ctx.kind === "org"
@@ -264,6 +289,7 @@ export async function decideHitlCheckpoint(
     if (!existing) {
       throw new NotFoundError("HITL checkpoint not found for this workspace.");
     }
+    if (existing.state === "EXPIRED") throw new CheckpointExpiredError();
     if (existing.state !== "PENDING_APPROVAL" || existing.version !== input.expectedVersion) {
       throw new ConflictError(
         `Checkpoint already transitioned to ${existing.state} (v${existing.version}).`
@@ -297,7 +323,11 @@ export async function decideHitlCheckpoint(
     let resumedSpanName: string;
     let resumedSpanKind: "tool" | "hitl";
 
-    if (input.decision === "reject") {
+    if (!isDemoSimulation) {
+      executionResult = {};
+      resumedSpanName = "";
+      resumedSpanKind = "hitl";
+    } else if (input.decision === "reject") {
       const safeCapCents = Math.max(5_000, policy.hitlSpendThresholdCents - 5_000);
       const replanPayload =
         existing.toolName === "issue_refund"
@@ -344,14 +374,14 @@ export async function decideHitlCheckpoint(
     const [updatedCheckpoint] = await tx
       .update(hitlCheckpoints)
       .set({
-        state: "COMPLETED",
+        state: isDemoSimulation ? "COMPLETED" : input.decision === "reject" ? "REJECTED" : input.decision === "edit_approve" ? "EDITED_APPROVED" : "APPROVED",
         editedPayload: safeEditedPayload,
         decisionNote: input.note?.trim() || null,
         decidedByUserId,
         decidedByLabel: operatorLabel,
         decidedAt: now,
         updatedAt: now,
-        executionResult,
+        executionResult: isDemoSimulation ? executionResult : null,
         version: sql`${hitlCheckpoints.version} + 1`,
       })
       .where(
@@ -359,13 +389,21 @@ export async function decideHitlCheckpoint(
           eq(hitlCheckpoints.id, input.checkpointId),
           eq(hitlCheckpoints.state, "PENDING_APPROVAL"),
           eq(hitlCheckpoints.version, input.expectedVersion),
+          sql`(${hitlCheckpoints.expiresAt} IS NULL OR ${hitlCheckpoints.expiresAt} > clock_timestamp())`,
           tenantFilter
         )
       )
       .returning();
 
     if (!updatedCheckpoint) {
+      if (existing.expiresAt && existing.expiresAt.getTime() <= Date.now()) throw new CheckpointExpiredError();
       throw new ConflictError("Checkpoint was concurrently modified by another operator.");
+    }
+
+    if (!isDemoSimulation) {
+      // Approval authorizes the customer's worker. Only that worker can report execution.
+      return { updatedCheckpoint, resumedSpanId: null,
+        callbackUrl: existing.callbackUrl ?? null, callbackSecret: existing.callbackSecret ?? null };
     }
 
     const [rootSpan] = await tx

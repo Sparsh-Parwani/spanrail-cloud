@@ -1,0 +1,2 @@
+ALTER TABLE "hitl_checkpoints" DROP CONSTRAINT "chk_hitl_state";--> statement-breakpoint
+ALTER TABLE "hitl_checkpoints" ADD CONSTRAINT "chk_hitl_state" CHECK ("hitl_checkpoints"."state" IN ('PENDING_APPROVAL','APPROVED','EDITED_APPROVED','REJECTED','REJECTED_RETRYING','COMPLETED','EXPIRED'));

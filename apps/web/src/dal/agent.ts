@@ -5,10 +5,10 @@ import { createGoogle } from "@ai-sdk/google";
 import { createOpenAI } from "@ai-sdk/openai";
 import { createAISDKObserver, createSpanrail } from "@spanrail/sdk";
 import { generateText, isStepCount, tool } from "ai";
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { z } from "zod";
 import { assertCapability, AuthorizationError, type WorkspaceContext } from "@/dal/context";
-import { consumeRateLimitBucket } from "@/dal/sandbox";
+import { reserveAiBudget } from "@/dal/ai-budget";
 import {
   buildSemanticCacheKey,
   lookupSemanticCache,
@@ -16,7 +16,7 @@ import {
 } from "@/dal/semantic-cache";
 import { getTenantPolicy, ingestTraceBatch } from "@/dal/traces";
 import { db } from "@/db";
-import { hitlCheckpoints, sandboxTenants, spans } from "@/db/schema";
+import { hitlCheckpoints, spans } from "@/db/schema";
 import { estimateCostMicrocents, redactPiiInString } from "@/lib/guardrails";
 
 export const runAgentRequestSchema = z.object({
@@ -123,55 +123,6 @@ const SCENARIOS: Record<RunAgentRequest["scenario"], ScenarioBlueprint> = {
   },
 };
 
-function todayUtcKey(): string {
-  return new Date().toISOString().slice(0, 10);
-}
-
-async function acquireLiveLlmSlot(ctx: WorkspaceContext): Promise<{
-  allowed: boolean;
-  reason?: string;
-}> {
-  if (ctx.kind === "readonly_preview") {
-    return { allowed: false, reason: "readonly_preview" };
-  }
-
-  const globalCap = await consumeRateLimitBucket({
-    key: `global_gemini_daily:${todayUtcKey()}`,
-    limit: 200,
-    windowMs: 24 * 60 * 60 * 1000,
-    cost: 1,
-  });
-  if (!globalCap.allowed) {
-    return { allowed: false, reason: "daily_server_llm_budget_reached" };
-  }
-
-  if (ctx.kind === "sandbox") {
-    const updated = await db
-      .update(sandboxTenants)
-      .set({
-        liveLlmCalls: sql`${sandboxTenants.liveLlmCalls} + 1`,
-      })
-      .where(and(eq(sandboxTenants.id, ctx.sandboxId), sql`${sandboxTenants.liveLlmCalls} < 5`))
-      .returning({ id: sandboxTenants.id });
-
-    if (updated.length === 0) {
-      return { allowed: false, reason: "sandbox_live_llm_cap_reached" };
-    }
-  } else {
-    const orgCap = await consumeRateLimitBucket({
-      key: `org_gemini_daily:${ctx.orgId}:${todayUtcKey()}`,
-      limit: 5,
-      windowMs: 24 * 60 * 60 * 1000,
-      cost: 1,
-    });
-    if (!orgCap.allowed) {
-      return { allowed: false, reason: "org_daily_server_llm_cap_reached" };
-    }
-  }
-
-  return { allowed: true };
-}
-
 export async function runHitlDemoAgent(
   ctx: WorkspaceContext,
   input: RunAgentRequest,
@@ -206,16 +157,19 @@ export async function runHitlDemoAgent(
     | "deterministic"
     | "semantic_cache" = "deterministic";
   let fallbackReason: string | undefined;
-  let modelId = process.env.GEMINI_MODEL_ID?.trim() || "gemini-3.8-flash";
+  let modelId = input.mode === "byok" && input.byok
+    ? input.byok.model?.trim() || (input.byok.provider === "openai" ? "gpt-4.1-mini" : input.byok.provider === "anthropic" ? "claude-sonnet-4-5" : "gemini-3.8-flash")
+    : process.env.GEMINI_MODEL_ID?.trim() || "gemini-3.8-flash";
   let providerName: "google" | "openai" | "anthropic" | "deterministic" = "deterministic";
   let proposedPayload: Record<string, unknown> = { ...scenario.defaultProposedPayload };
 
-  // Real Semantic Cache Check (wired directly to guardrail_policies.semantic_cache_enabled)
+  // Exact prompt cache, partitioned by the requested execution source and policy.
   const cacheKeyHash = buildSemanticCacheKey({
     serviceName: scenario.agentName,
     model: modelId,
     promptVersion: "v15",
     prompt: promptForModel,
+    provenance: JSON.stringify([input.mode, input.byok?.provider, Boolean(process.env.GOOGLE_GENERATIVE_AI_API_KEY?.trim()), policy]),
   });
 
   const cachedPlan = policy.semanticCacheEnabled
@@ -281,7 +235,7 @@ export async function runHitlDemoAgent(
     if (!serverGeminiKey) {
       fallbackReason = "server_gemini_key_unset";
     } else {
-      const slot = await acquireLiveLlmSlot(ctx);
+      const slot = await reserveAiBudget(ctx, 1);
       if (slot.allowed) {
         liveModel = createGoogle({ apiKey: serverGeminiKey })(modelId);
         modeUsed = "live_gemini";
@@ -302,7 +256,7 @@ export async function runHitlDemoAgent(
         : "spanrail-deterministic-v1",
     provider: cachedPlan ? "deterministic" : liveModel ? providerName : "deterministic",
     confidenceBps: scenario.confidenceBps,
-    tags: [input.scenario, ...(cachedPlan ? ["semantic_cache"] : [])],
+    tags: ["demo_simulation", input.scenario, ...(cachedPlan ? ["semantic_cache"] : [])],
   });
 
   traceHandle.span({
@@ -440,7 +394,7 @@ export async function runHitlDemoAgent(
   }
 
   // Persist sanitized plan into semantic cache if enabled and this run was a miss
-  if (policy.semanticCacheEnabled && !cachedPlan) {
+  if (policy.semanticCacheEnabled && !cachedPlan && !fallbackReason) {
     await storeSemanticCache(ctx, {
       cacheKeyHash,
       serviceName: scenario.agentName,

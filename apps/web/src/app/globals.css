@@ -155,3 +155,11 @@ option {
     scroll-behavior: auto !important;
   }
 }
+@media (pointer: coarse) {
+  :where(button, a[href], input:not([type="hidden"]):not([type="checkbox"]), select, [role="switch"]) {
+    min-height: 44px;
+    min-width: 44px;
+  }
+  :where(a[href]) { display: inline-flex; align-items: center; }
+  :where(input, select, textarea) { font-size: 16px; }
+}

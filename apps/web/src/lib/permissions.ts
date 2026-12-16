@@ -189,12 +189,17 @@ export function canReadonlyPreviewPerform(capability: WorkspaceCapability): bool
  */
 export function sanitizeCallbackUrl(raw: string | null | undefined, fallback = "/"): string {
   if (!raw || typeof raw !== "string") return fallback;
+  if (/[\u0000-\u0020\u007f\\]/.test(raw)) return fallback;
   const trimmed = raw.trim();
   if (!trimmed.startsWith("/") || trimmed.startsWith("//") || trimmed.startsWith("/\\")) {
     return fallback;
   }
-  if (trimmed.startsWith("/api/sandbox/bootstrap")) {
+  try {
+    const base = new URL("https://spanrail.invalid");
+    const parsed = new URL(trimmed, base);
+    if (parsed.origin !== base.origin || parsed.pathname.startsWith("/api/sandbox/bootstrap")) return fallback;
+    return `${parsed.pathname}${parsed.search}${parsed.hash}`;
+  } catch {
     return fallback;
   }
-  return trimmed;
 }

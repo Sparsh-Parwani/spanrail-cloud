@@ -71,6 +71,7 @@ export const auth = betterAuth({
   },
   emailAndPassword: {
     enabled: true,
+    disableSignUp: true,
     minPasswordLength: 10,
   },
   ...(githubClientId && githubClientSecret

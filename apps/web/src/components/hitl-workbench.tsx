@@ -1,5 +1,6 @@
 "use client";
 
+import { invokeAction } from "@/lib/action-transport";
 import { Dialog } from "@base-ui/react/dialog";
 import { useQueryClient } from "@tanstack/react-query";
 import {
@@ -16,6 +17,7 @@ import {
   XCircle,
 } from "lucide-react";
 import Link from "next/link";
+import { useSearchParams, useRouter } from "next/navigation";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { toast } from "sonner";
 import { decideHitlCheckpointAction } from "@/app/actions";
@@ -51,9 +53,10 @@ function getCheckpointStateBadge(state: string): { label: string; className: str
           "bg-[var(--accent-spark-badge-bg)] text-[var(--accent-spark)] border border-[rgba(242,153,74,0.32)]",
       };
     case "COMPLETED":
+      return { label: "Demo completed", className: "bg-[var(--status-pass-badge-bg)] text-[var(--status-pass)]" };
     case "APPROVED":
       return {
-        label: "Completed",
+        label: "Approved · worker pending",
         className:
           "bg-[var(--status-pass-badge-bg)] text-[var(--status-pass)] border border-[rgba(52,211,153,0.28)]",
       };
@@ -63,9 +66,10 @@ function getCheckpointStateBadge(state: string): { label: string; className: str
         className:
           "bg-[var(--status-edited-badge-bg)] text-[var(--status-edited)] border border-[rgba(192,132,252,0.3)]",
       };
+    case "REJECTED":
     case "REJECTED_RETRYING":
       return {
-        label: "Rejected · retrying",
+        label: state === "REJECTED" ? "Rejected" : "Rejected · retrying",
         className:
           "bg-[var(--status-fail-badge-bg)] text-[var(--status-fail)] border border-[rgba(248,113,113,0.28)]",
       };
@@ -349,7 +353,7 @@ function HitlDecisionPane({
                   className="inline-flex min-h-[44px] items-center gap-1.5 rounded-md bg-[var(--status-edited)] px-3.5 text-[13px] font-semibold text-[var(--accent-brand-ink)] disabled:opacity-50 [@media(pointer:fine)]:min-h-9"
                 >
                   <Check className="h-4 w-4 shrink-0" aria-hidden="true" />
-                  <span>Commit edit &amp; resume</span>
+                  <span>{checkpoint.sourceKind === "sdk" ? "Approve edited request" : "Approve edit & simulate outcome"}</span>
                 </button>
               </div>
             </div>
@@ -420,7 +424,7 @@ function HitlDecisionPane({
                 className="inline-flex min-h-[44px] items-center gap-1.5 rounded-md bg-[var(--status-fail)] px-3.5 text-[13px] font-semibold text-[var(--accent-brand-ink)] disabled:opacity-50 [@media(pointer:fine)]:min-h-9"
               >
                 <RotateCcw className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                <span>Reject &amp; run bounded retry</span>
+                <span>{checkpoint.sourceKind === "sdk" ? "Reject request" : "Reject & simulate bounded retry"}</span>
               </button>
             </div>
           </section>
@@ -431,7 +435,7 @@ function HitlDecisionPane({
             <div className="flex items-center justify-between gap-2">
               <span className="inline-flex items-center gap-1.5 text-[12px] font-semibold text-[var(--status-pass)]">
                 <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
-                <span>Resumed execution output</span>
+                <span>{checkpoint.sourceKind === "demo" ? "Demo simulation outcome" : "Reported execution output"}</span>
               </span>
               {checkpoint.decidedByLabel ? (
                 <span className="font-mono text-[11px] text-[var(--ink-secondary)]">
@@ -444,6 +448,7 @@ function HitlDecisionPane({
                 Note: {checkpoint.decisionNote}
               </p>
             ) : null}
+            <Link href={`/?trace=${checkpoint.traceId}`} className="inline-flex min-h-11 items-center text-[var(--accent-brand-text)] underline">Follow this outcome to its trace</Link>
             <pre className="overflow-x-auto rounded bg-[var(--bg-surface-solid)] p-2.5 font-mono text-[11px] text-[var(--ink-primary)]">
               {JSON.stringify(checkpoint.executionResult, null, 2)}
             </pre>
@@ -451,7 +456,7 @@ function HitlDecisionPane({
         ) : null}
       </div>
 
-      {isPending ? (
+      {isPending && actionMode === "idle" ? (
         <div className="shrink-0 border-t border-[var(--border-whisper)] bg-[var(--bg-canvas)] px-4 py-3">
           {!canDecide ? (
             <p className="text-[12px] text-[var(--ink-muted)]">
@@ -477,7 +482,7 @@ function HitlDecisionPane({
                 disabled={isSubmitting}
                 onClick={() => {
                   setEditDraft(JSON.stringify(checkpoint.proposedPayload, null, 2));
-                  setActionMode(actionMode === "edit" ? "idle" : "edit");
+                  setActionMode("edit");
                 }}
                 className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-md border border-[rgba(192,132,252,0.4)] bg-[var(--status-edited-badge-bg)] px-3 text-[13px] font-medium text-[var(--status-edited)] active:scale-[0.97] disabled:opacity-50"
               >
@@ -491,11 +496,11 @@ function HitlDecisionPane({
               <button
                 type="button"
                 disabled={isSubmitting}
-                onClick={() => setActionMode(actionMode === "reject" ? "idle" : "reject")}
+                onClick={() => setActionMode("reject")}
                 className="inline-flex min-h-[44px] items-center justify-center gap-2 rounded-md border border-[rgba(248,113,113,0.4)] bg-[var(--status-fail-badge-bg)] px-3 text-[13px] font-medium text-[var(--status-fail)] active:scale-[0.97] disabled:opacity-50"
               >
                 <XCircle className="h-4 w-4 shrink-0" aria-hidden="true" />
-                <span>Reject &amp; retry</span>
+                <span>{checkpoint.sourceKind === "sdk" ? "Reject request" : "Reject & simulate retry"}</span>
                 <kbd className="hidden rounded bg-[rgba(5,11,15,0.35)] px-1 py-0.5 font-mono text-[10px] lg:inline-block">
                   Alt+X
                 </kbd>
@@ -516,6 +521,7 @@ export function HitlWorkbench() {
     checkpoints,
     setCheckpoints,
     policy,
+    reconcile,
     shell,
     sseStatus,
     isRunningAgent,
@@ -525,11 +531,14 @@ export function HitlWorkbench() {
   const canDecide =
     shell.workspace.kind === "sandbox" || shell.workspace.role !== "viewer";
 
+  const searchParams = useSearchParams();
+  const router = useRouter();
+  const linkedId = searchParams.get("checkpoint");
   const [tab, setTab] = useState<"pending" | "history">("pending");
   const [selectedId, setSelectedId] = useState<string | null>(
-    () => checkpoints.find((c) => c.state === "PENDING_APPROVAL")?.id ?? checkpoints[0]?.id ?? null
+    () => linkedId ?? checkpoints.find((c) => c.state === "PENDING_APPROVAL")?.id ?? checkpoints[0]?.id ?? null
   );
-  const [mobileSheetOpen, setMobileSheetOpen] = useState(false);
+  const [mobileSheetOpen, setMobileSheetOpen] = useState(Boolean(linkedId));
   const [actionMode, setActionMode] = useState<"idle" | "edit" | "reject">("idle");
   const [editDraft, setEditDraft] = useState("{}");
   const [rejectNote, setRejectNote] = useState(
@@ -537,7 +546,8 @@ export function HitlWorkbench() {
   );
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [rollbackFlashId, setRollbackFlashId] = useState<string | null>(null);
-  const [clockMs, setClockMs] = useState(() => Date.now());
+  const [decisionError, setDecisionError] = useState<string | null>(null);
+  const [clockMs, setClockMs] = useState(0);
 
   useEffect(() => {
     const id = setInterval(() => {
@@ -560,21 +570,22 @@ export function HitlWorkbench() {
   const visibleList = tab === "pending" ? pendingItems : historyItems;
 
   const activeCheckpoint = useMemo(() => {
-    const direct = checkpoints.find((c) => c.id === selectedId);
+    const direct = checkpoints.find((c) => c.id === (linkedId ?? selectedId));
     if (direct) return direct;
     return visibleList[0] ?? checkpoints[0] ?? null;
-  }, [checkpoints, selectedId, visibleList]);
+  }, [checkpoints, linkedId, selectedId, visibleList]);
 
   const handleSelectCheckpoint = useCallback(
     (item: HitlCheckpointDto) => {
       setSelectedId(item.id);
+      router.replace(`/hitl?checkpoint=${item.id}`, { scroll: false });
       setActionMode("idle");
       setEditDraft(JSON.stringify(item.proposedPayload, null, 2));
       if (!isDesktop) {
         setMobileSheetOpen(true);
       }
     },
-    [isDesktop]
+    [isDesktop, router]
   );
 
   const handleCommitDecision = useCallback(
@@ -588,6 +599,7 @@ export function HitlWorkbench() {
 
       async function runAttempt(): Promise<void> {
         setIsSubmitting(true);
+        setDecisionError(null);
         const snapshot = target;
 
         setCheckpoints((prev) =>
@@ -597,7 +609,7 @@ export function HitlWorkbench() {
                   ...c,
                   state:
                     decision === "reject"
-                      ? "REJECTED_RETRYING"
+                      ? target.sourceKind === "sdk" ? "REJECTED" : "REJECTED_RETRYING"
                       : decision === "edit_approve"
                         ? "EDITED_APPROVED"
                         : "APPROVED",
@@ -608,17 +620,24 @@ export function HitlWorkbench() {
           )
         );
 
-        const res = await decideHitlCheckpointAction({
+        const res = await invokeAction(() => decideHitlCheckpointAction({
           checkpointId: target.id,
           expectedVersion: target.version,
           decision,
           editedPayload: editedPayload ?? null,
           note: note ?? null,
-        });
+        }));
 
         setIsSubmitting(false);
 
         if (!res.ok) {
+          setDecisionError(res.code === "TRANSPORT_UNKNOWN" ? "The response was lost. Refreshing the recorded decision; your draft is preserved. Check the checkpoint state before retrying." : res.error);
+          if (res.code === "TRANSPORT_UNKNOWN" || res.code === "CONFLICT" || res.code === "CHECKPOINT_EXPIRED") {
+            toast.error(res.error);
+            const refreshed = await reconcile();
+            setDecisionError(refreshed ? "Saved checkpoint state refreshed. Review its current state before retrying; your draft is preserved." : "Saved state could not be refreshed. Your draft is preserved. Reload and check the checkpoint before retrying.");
+            return;
+          }
           setCheckpoints((prev) =>
             prev.map((c) => (c.id === snapshot.id ? snapshot : c))
           );
@@ -646,27 +665,27 @@ export function HitlWorkbench() {
         await queryClient.invalidateQueries({ queryKey: ["traces"] });
 
         toast.success(
-          decision === "reject"
-            ? "Rejected — bounded agent retry completed"
+          target.sourceKind === "sdk" ? "Decision recorded; awaiting external worker" : decision === "reject"
+            ? "Demo simulation: rejected and replanned"
             : decision === "edit_approve"
-              ? "Edited payload approved & agent resumed"
-              : "Approved & agent execution resumed",
+              ? "Demo simulation: edited payload approved"
+              : "Demo simulation: approved",
           {
-            description: `Appended span ${res.data.resumedSpanId.slice(0, 8)} to trace`,
+            description: res.data.resumedSpanId ? `Demo simulation appended span ${res.data.resumedSpanId.slice(0, 8)} to trace` : "Decision recorded. External worker execution has not been reported.",
           }
         );
       }
 
       await runAttempt();
     },
-    [canDecide, isSubmitting, queryClient, setCheckpoints]
+    [canDecide, isSubmitting, queryClient, setCheckpoints, reconcile]
   );
 
   // Modifier-chord decision shortcuts (WCAG 2.1.4 safe, macOS Option-safe via event.code):
   // J/K navigation (when not typing), Alt+A Approve, Alt+E Edit payload, Alt+X Reject & retry
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent) => {
-      if (event.metaKey || event.ctrlKey) return;
+      if (event.metaKey || event.ctrlKey || isTypingElement(event.target) || actionMode !== "idle" || isSubmitting) return;
 
       if (
         event.altKey &&
@@ -692,7 +711,7 @@ export function HitlWorkbench() {
         }
       }
 
-      if (event.altKey || isTypingElement(event.target)) return;
+      if (event.altKey || !(event.target instanceof Element) || !event.target.closest('[aria-label="Approval inbox"]')) return;
 
       const key = event.key.toLowerCase();
       if (key === "j" && visibleList.length > 0) {
@@ -700,29 +719,28 @@ export function HitlWorkbench() {
         const idx = visibleList.findIndex((c) => c.id === activeCheckpoint?.id);
         const nextItem = visibleList[Math.min(visibleList.length - 1, idx + 1)] ?? visibleList[0];
         if (nextItem) {
-          setSelectedId(nextItem.id);
-          setActionMode("idle");
+          handleSelectCheckpoint(nextItem);
         }
       } else if (key === "k" && visibleList.length > 0) {
         event.preventDefault();
         const idx = visibleList.findIndex((c) => c.id === activeCheckpoint?.id);
         const prevItem = visibleList[Math.max(0, idx - 1)] ?? visibleList[0];
         if (prevItem) {
-          setSelectedId(prevItem.id);
-          setActionMode("idle");
+          handleSelectCheckpoint(prevItem);
         }
       }
     };
 
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [activeCheckpoint, canDecide, handleCommitDecision, visibleList]);
+  }, [activeCheckpoint, actionMode, isSubmitting, canDecide, handleCommitDecision, handleSelectCheckpoint, visibleList]);
 
   const dispatchScenario = async (scenario: AgentScenario) => {
     const res = await runDemoAgent(scenario);
     if (res.checkpointId) {
       setTab("pending");
       setSelectedId(res.checkpointId);
+      router.replace(`/hitl?checkpoint=${res.checkpointId}`, { scroll: false });
     }
   };
 
@@ -747,7 +765,7 @@ export function HitlWorkbench() {
             </span>
           </div>
           <p className="mt-0.5 text-[12px] text-[var(--ink-secondary)]">
-            Stateless Postgres checkpoints paused across serverless requests.{" "}
+            Review risky tool requests before approving them.{" "}
             <span className="hidden font-mono text-[var(--ink-muted)] lg:inline">
               J/K select · Alt+A approve · Alt+E edit JSON · Alt+X reject
             </span>
@@ -785,6 +803,8 @@ export function HitlWorkbench() {
         </div>
       </div>
 
+      {isSubmitting ? <p role="status" className="shrink-0 px-4 py-2 text-[13px] text-[var(--ink-secondary)]">Saving decision. The recorded state is not yet confirmed.</p> : null}
+      {decisionError ? <p role="alert" className="shrink-0 border-b border-[var(--border-whisper)] px-4 py-3 text-[13px] text-[var(--status-fail)]">{decisionError}</p> : null}
       <div className="flex min-h-0 flex-1 overflow-hidden">
         <section
           aria-label="Approval inbox"
@@ -841,6 +861,7 @@ export function HitlWorkbench() {
                       <button
                         type="button"
                         onClick={() => handleSelectCheckpoint(item)}
+                        aria-pressed={isSelected}
                         className={
                           isSelected
                             ? "relative flex w-full flex-col gap-1.5 border-l-2 border-[var(--accent-brand)] bg-[var(--bg-subtle)] px-3.5 py-3 text-left"

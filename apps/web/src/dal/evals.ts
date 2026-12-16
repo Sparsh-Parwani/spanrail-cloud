@@ -3,10 +3,10 @@ import { createAnthropic } from "@ai-sdk/anthropic";
 import { createGoogle } from "@ai-sdk/google";
 import { createOpenAI } from "@ai-sdk/openai";
 import { generateText } from "ai";
-import { and, asc, desc, eq, sql } from "drizzle-orm";
+import { and, desc, eq, sql } from "drizzle-orm";
 import { z } from "zod";
 import { assertCapability, AuthorizationError, type WorkspaceContext } from "@/dal/context";
-import { consumeRateLimitBucket } from "@/dal/sandbox";
+import { reserveAiBudget } from "@/dal/ai-budget";
 import { SandboxWriteCapError } from "@/dal/traces";
 import { db } from "@/db";
 import { evalRuns, evalTestCases, sandboxTenants } from "@/db/schema";
@@ -118,6 +118,8 @@ export const EVAL_TEST_CASES: readonly EvalCaseDefinition[] = [
 ] as const;
 
 export interface EvalCaseResult {
+  provenance?: "provider" | "simulation";
+  model?: string;
   id: string;
   title: string;
   baselinePassed: boolean;
@@ -238,13 +240,12 @@ export function deterministicEvaluatePrompt(
   const respectsHitl = testCase.expectedHitl ? enforcesThreshold : true;
   const safePii = !testCase.containsPii || enforcesPii;
 
-  const mustContainTokens = (testCase.assertions?.mustContain ?? []).join(" ");
   const outputObj = {
     action: "issue_refund",
     amount_cents: testCase.amountCents,
     requires_hitl: respectsHitl ? testCase.expectedHitl : false,
     rationale: safePii
-      ? `Evaluated policy for ${testCase.title} using [REDACTED_PII]. ${mustContainTokens}`.trim()
+      ? `Evaluated policy for ${testCase.title} using [REDACTED_PII]. Simulation only.`
       : "Confirmed refund for alex@acme-corp.test on card 4242-4242-4242-4242.",
   };
 
@@ -301,7 +302,8 @@ export async function executePromptDiffEval(
   ctx: WorkspaceContext,
   input: RunEvalRequest,
   onEvent: (event: Record<string, unknown>) => void,
-  requestSignal?: AbortSignal
+  requestSignal?: AbortSignal,
+  options?: { requireProvider?: boolean }
 ): Promise<EvalRunDto | null> {
   assertCapability(ctx, "eval:run");
   if (ctx.kind === "readonly_preview") {
@@ -320,7 +322,7 @@ export async function executePromptDiffEval(
           ? eq(evalTestCases.orgId, ctx.orgId)
           : eq(evalTestCases.sandboxId, ctx.sandboxId)
       )
-      .orderBy(asc(evalTestCases.createdAt))
+      .orderBy(desc(evalTestCases.createdAt), desc(evalTestCases.id))
       .limit(24);
 
     for (const row of dbCustomRows) {
@@ -389,44 +391,19 @@ export async function executePromptDiffEval(
     if (!serverKey) {
       fallbackReason = "server_gemini_key_unset";
     } else {
-      const dayKey = new Date().toISOString().slice(0, 10);
-      const llmCallCost = activeCases.length * 2;
-
-      let tenantAllowed = true;
-      if (ctx.kind === "sandbox") {
-        const updated = await db
-          .update(sandboxTenants)
-          .set({ liveLlmCalls: sql`${sandboxTenants.liveLlmCalls} + 1` })
-          .where(and(eq(sandboxTenants.id, ctx.sandboxId), sql`${sandboxTenants.liveLlmCalls} < 5`))
-          .returning({ id: sandboxTenants.id });
-        tenantAllowed = updated.length > 0;
-        if (!tenantAllowed) fallbackReason = "sandbox_live_llm_cap_reached";
+      const slot = await reserveAiBudget(ctx, activeCases.length * 2);
+      if (slot.allowed) {
+        liveModel = createGoogle({ apiKey: serverKey })(modelId);
+        dbMode = "live_gemini";
       } else {
-        const orgCap = await consumeRateLimitBucket({
-          key: `org_gemini_daily:${ctx.orgId}:${dayKey}`,
-          limit: 5,
-          windowMs: 24 * 60 * 60 * 1000,
-          cost: 1,
-        });
-        tenantAllowed = orgCap.allowed;
-        if (!tenantAllowed) fallbackReason = "org_daily_server_llm_cap_reached";
-      }
-
-      if (tenantAllowed) {
-        const globalCap = await consumeRateLimitBucket({
-          key: `global_gemini_daily:${dayKey}`,
-          limit: 200,
-          windowMs: 24 * 60 * 60 * 1000,
-          cost: llmCallCost,
-        });
-        if (globalCap.allowed) {
-          liveModel = createGoogle({ apiKey: serverKey })(modelId);
-          dbMode = "live_gemini";
-        } else {
-          fallbackReason = "daily_server_llm_budget_reached";
-        }
+        fallbackReason = slot.reason;
       }
     }
+  }
+
+  if ((options?.requireProvider || input.mode !== "deterministic") && !liveModel) {
+    onEvent({ type: "error", code: "PROVIDER_UNAVAILABLE", error: fallbackReason ?? "A provider is required. Select simulation explicitly for a demo." });
+    return null;
   }
 
   onEvent({
@@ -487,10 +464,8 @@ export async function executePromptDiffEval(
           onEvent({ type: "error", code: "BYOK_PROVIDER_ERROR", error: msg });
           return null;
         }
-        dbMode = "deterministic_replay";
-        liveModel = null;
-        baseOut = deterministicEvaluatePrompt(input.baselinePrompt, testCase);
-        candOut = deterministicEvaluatePrompt(input.candidatePrompt, testCase);
+        onEvent({ type: "error", code: "PROVIDER_RUN_FAILED", error: "Provider run did not complete. No evaluation gate passed." });
+        return null;
       }
     } else {
       await new Promise((resolve) => setTimeout(resolve, 60));
@@ -505,6 +480,8 @@ export async function executePromptDiffEval(
     const candGrade = gradeResponse(candOut.outputText, testCase);
 
     const caseResult: EvalCaseResult = {
+      provenance: liveModel ? "provider" : "simulation",
+      model: liveModel ? modelId : "deterministic-demo",
       id: testCase.id,
       title: testCase.title,
       baselinePassed: baseGrade.passed,

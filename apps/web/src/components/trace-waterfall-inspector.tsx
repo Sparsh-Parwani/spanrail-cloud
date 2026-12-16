@@ -1,9 +1,13 @@
 "use client";
 
+import { invokeAction } from "@/lib/action-transport";
+import { useWorkspaceLive } from "@/components/workspace-live-context";
+import { useRouter } from "next/navigation";
+import { workspaceCacheScope } from "@/lib/workspace-cache";
 import { Dialog } from "@base-ui/react/dialog";
 import { Tabs } from "@base-ui/react/tabs";
 import { useQuery } from "@tanstack/react-query";
-import { AnimatePresence, m } from "framer-motion";
+import { m } from "framer-motion";
 import {
   Check,
   CheckCircle2,
@@ -27,7 +31,6 @@ import {
   getGuardrailLabel,
   getStatusBadgeStyle,
 } from "@/lib/format";
-import { useBreakpoint } from "@/lib/use-breakpoint";
 
 interface InspectorProps {
   traceId: string | null;
@@ -132,6 +135,9 @@ function InspectorBody({
   rollbackFlashTraceId,
   canAnnotate,
 }: InspectorProps & { traceId: string }) {
+  const router = useRouter();
+  const { shell } = useWorkspaceLive();
+  const scope = workspaceCacheScope(shell.workspace);
   const [selectedSpanId, setSelectedSpanId] = useState<string | null>(null);
   const [promotingEval, setPromotingEval] = useState(false);
 
@@ -139,9 +145,9 @@ function InspectorBody({
     trace: TraceRowDto;
     spans: SpanDto[];
   }>({
-    queryKey: ["trace-spans", traceId],
-    queryFn: async () => {
-      const res = await fetch(`/api/v1/traces/${encodeURIComponent(traceId)}/spans`);
+    queryKey: ["trace-spans", scope, traceId],
+    queryFn: async ({ signal }) => {
+      const res = await fetch(`/api/v1/traces/${encodeURIComponent(traceId)}/spans`, { signal });
       if (!res.ok) {
         throw new Error(`HTTP ${res.status}`);
       }
@@ -152,7 +158,9 @@ function InspectorBody({
 
   const trace = data?.trace;
   const spanList = data?.spans ?? [];
-  const activeSpan = spanList.find((s) => s.id === selectedSpanId) ?? spanList[0] ?? null;
+  const outcomeSpan = spanList.find((span) => span.attributes.execution_result);
+  const activeSpan = spanList.find((s) => s.id === selectedSpanId) ?? outcomeSpan ?? spanList[0] ?? null;
+  const isSimulation = trace?.isFixtureBase || trace?.tags.some((tag) => ["demo_simulation", "example_simulation"].includes(tag)) || Boolean(outcomeSpan && (outcomeSpan.attributes.execution_result as { mode?: string }).mode === "sandbox_demo_simulation");
 
   const totalMs = Math.max(
     1,
@@ -176,12 +184,13 @@ function InspectorBody({
   const handlePromoteEval = async () => {
     if (!trace || promotingEval) return;
     setPromotingEval(true);
-    const res = await promoteTraceToEvalAction({ traceId: trace.id });
+    const res = await invokeAction(() => promoteTraceToEvalAction({ traceId: trace.id }));
     setPromotingEval(false);
     if (!res.ok) {
       toast.error("Unable to add trace to eval dataset", { description: res.error });
       return;
     }
+    router.push(`/evals?case=${res.data.id}&trace=${trace.id}`);
     toast.success("Promoted trace to /evals dataset", {
       description: res.data.title,
     });
@@ -206,6 +215,7 @@ function InspectorBody({
                 {statusBadge.label}
               </span>
             ) : null}
+            {isSimulation ? <span className="text-[12px] text-[var(--accent-spark)]">Demo simulation · no external execution</span> : null}
             {guardrailLabel ? (
               <span className="rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--accent-spark)]">
                 {guardrailLabel}
@@ -329,6 +339,7 @@ function InspectorBody({
                       <button
                         type="button"
                         onClick={() => setSelectedSpanId(span.id)}
+                        aria-pressed={isSelected}
                         className={
                           isSelected
                             ? "w-full rounded-md border border-[var(--border-hover)] bg-[var(--bg-raised)] px-2.5 py-2 text-left"
@@ -520,29 +531,6 @@ function InspectorBody({
 }
 
 export function TraceWaterfallInspector(props: InspectorProps) {
-  const tier = useBreakpoint();
-  const isDesktop = tier === "desktop";
-
-  if (isDesktop) {
-    return (
-      <AnimatePresence initial={false}>
-        {props.traceId ? (
-          <m.aside
-            key="desktop-inspector"
-            aria-label="Trace waterfall inspector"
-            initial={{ opacity: 0, x: 24 }}
-            animate={{ opacity: 1, x: 0 }}
-            exit={{ opacity: 0, x: 24 }}
-            transition={{ duration: 0.18, ease: [0.22, 1, 0.36, 1] }}
-            className="h-full w-[460px] shrink-0 border-l border-[var(--border-whisper)] bg-[var(--bg-surface-solid)]"
-          >
-            <InspectorBody {...props} traceId={props.traceId} />
-          </m.aside>
-        ) : null}
-      </AnimatePresence>
-    );
-  }
-
   return (
     <Dialog.Root
       open={Boolean(props.traceId)}

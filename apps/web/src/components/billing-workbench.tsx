@@ -1,5 +1,6 @@
 "use client";
 
+import { invokeAction } from "@/lib/action-transport";
 import {
   CheckCircle2,
   CreditCard,
@@ -77,7 +78,7 @@ export function BillingWorkbench({ snapshot }: { snapshot: BillingSnapshotProp }
     if (!isOrgAdmin || shell.workspace.kind !== "org") return;
     setCheckoutSlug(slug);
     try {
-      const res = await createOrgCheckoutAction({ slug });
+      const res = await invokeAction(() => createOrgCheckoutAction({ slug }));
       if (!res.ok) {
         toast.error(res.error || "Polar sandbox checkout could not start.");
         return;
@@ -108,7 +109,7 @@ export function BillingWorkbench({ snapshot }: { snapshot: BillingSnapshotProp }
   const handleReplayTest = async () => {
     if (!canReplay || isReplaying) return;
     setIsReplaying(true);
-    const res = await replayIdempotencyWebhookTestAction();
+    const res = await invokeAction(() => replayIdempotencyWebhookTestAction());
     setIsReplaying(false);
 
     if (!res.ok) {

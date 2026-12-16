@@ -1,4 +1,4 @@
-import { and, eq } from "drizzle-orm";
+import { and, eq, sql } from "drizzle-orm";
 import { type NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { resolveWorkspaceContext, verifyOrgApiKeyHeader } from "@/dal/context";
@@ -33,6 +33,11 @@ export async function GET(
         : eq(hitlCheckpoints.sandboxId, ctx.sandboxId);
   }
 
+  await db.update(hitlCheckpoints).set({
+    state: "EXPIRED", updatedAt: sql`clock_timestamp()`, version: sql`${hitlCheckpoints.version} + 1`,
+  }).where(and(eq(hitlCheckpoints.id, id), tenantFilter,
+    eq(hitlCheckpoints.state, "PENDING_APPROVAL"), sql`${hitlCheckpoints.expiresAt} <= clock_timestamp()`));
+
   const [cp] = await db
     .select()
     .from(hitlCheckpoints)
@@ -43,23 +48,10 @@ export async function GET(
     return NextResponse.json({ error: "Checkpoint not found." }, { status: 404 });
   }
 
-  let effectiveState = cp.state;
-  if (
-    cp.state === "PENDING_APPROVAL" &&
-    cp.expiresAt &&
-    cp.expiresAt.getTime() <= Date.now()
-  ) {
-    effectiveState = "EXPIRED";
-    await db
-      .update(hitlCheckpoints)
-      .set({ state: "EXPIRED", updatedAt: new Date() })
-      .where(and(eq(hitlCheckpoints.id, cp.id), eq(hitlCheckpoints.state, "PENDING_APPROVAL")));
-  }
-
   return NextResponse.json({
     id: cp.id,
     traceId: cp.traceId,
-    state: effectiveState,
+    state: cp.state,
     sourceKind: cp.sourceKind,
     agentName: cp.agentName,
     toolName: cp.toolName,

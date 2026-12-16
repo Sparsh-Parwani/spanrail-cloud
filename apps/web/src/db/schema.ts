@@ -347,6 +347,8 @@ export const spans = pgTable(
     parentSpanId: uuid("parent_span_id").references((): AnyPgColumn => spans.id, {
       onDelete: "set null",
     }),
+    sourceSpanId: uuid("source_span_id"),
+    sourceParentSpanId: uuid("source_parent_span_id"),
     name: text("name").notNull(),
     kind: text("kind").notNull(),
     status: text("status").notNull(),
@@ -371,6 +373,7 @@ export const spans = pgTable(
     check("chk_spans_cost_microcents", sql`${table.costMicrocents} >= 0`),
     index("idx_spans_trace_offset").on(table.traceId, table.startOffsetMs.asc()),
     index("idx_spans_parent").on(table.parentSpanId),
+    uniqueIndex("uq_spans_trace_source").on(table.traceId, table.sourceSpanId),
   ]
 );
 
@@ -379,6 +382,7 @@ export const hitlCheckpoints = pgTable(
   {
     id: uuid("id").primaryKey().defaultRandom(),
     seq: bigserial("seq", { mode: "number" }).notNull().unique(),
+    changeSeq: bigserial("change_seq", { mode: "number" }).notNull().unique(),
     orgId: text("org_id").references(() => organization.id, { onDelete: "cascade" }),
     sandboxId: uuid("sandbox_id").references(() => sandboxTenants.id, { onDelete: "cascade" }),
     traceId: uuid("trace_id")
@@ -414,7 +418,7 @@ export const hitlCheckpoints = pgTable(
     check("chk_hitl_impact_cents", sql`${table.estimatedImpactCents} >= 0`),
     check(
       "chk_hitl_state",
-      sql`${table.state} IN ('PENDING_APPROVAL','APPROVED','EDITED_APPROVED','REJECTED_RETRYING','COMPLETED','EXPIRED')`
+      sql`${table.state} IN ('PENDING_APPROVAL','APPROVED','EDITED_APPROVED','REJECTED','REJECTED_RETRYING','COMPLETED','EXPIRED')`
     ),
     check("chk_hitl_version", sql`${table.version} >= 1`),
     check(
@@ -435,6 +439,8 @@ export const hitlCheckpoints = pgTable(
       .where(sql`${table.sandboxId} IS NOT NULL`),
     index("idx_hitl_updated_seq").on(table.updatedAt.desc(), table.seq.desc()),
     index("idx_hitl_trace_id").on(table.traceId),
+    index("idx_hitl_org_change").on(table.orgId, table.changeSeq),
+    index("idx_hitl_sandbox_change").on(table.sandboxId, table.changeSeq),
   ]
 );
 

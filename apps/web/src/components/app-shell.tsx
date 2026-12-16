@@ -23,6 +23,7 @@ import {
   WorkspaceLiveProvider,
 } from "@/components/workspace-live-context";
 import type { WorkspaceShellData } from "@/dal/shell";
+import { workspaceCacheScope } from "@/lib/workspace-cache";
 import { formatInt } from "@/lib/format";
 
 function SpanrailLogoMark({ className = "h-5 w-5" }: { className?: string }) {
@@ -212,7 +213,7 @@ function AppShellInner({ children }: { children: React.ReactNode }) {
                 onCheckedChange={(v) => void togglePolicyField("loopBreakerEnabled", v)}
               />
               <QuickPolicyRow
-                label="Semantic cache"
+                label="Exact prompt cache"
                 checked={policy.semanticCacheEnabled}
                 disabled={!canEditPolicy}
                 onCheckedChange={(v) => void togglePolicyField("semanticCacheEnabled", v)}
@@ -421,7 +422,7 @@ export function AppShell({
   children: React.ReactNode;
 }) {
   return (
-    <WorkspaceLiveProvider initialShell={initialShell}>
+    <WorkspaceLiveProvider key={workspaceCacheScope(initialShell.workspace)} initialShell={initialShell}>
       <AppShellInner>{children}</AppShellInner>
     </WorkspaceLiveProvider>
   );

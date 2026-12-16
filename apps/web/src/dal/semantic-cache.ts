@@ -6,11 +6,7 @@ import { db } from "@/db";
 import { semanticCacheEntries } from "@/db/schema";
 
 export function normalizePromptForCache(raw: string): string {
-  return raw
-    .toLowerCase()
-    .replace(/[^a-z0-9\s]/g, " ")
-    .replace(/\s+/g, " ")
-    .trim();
+  return raw.trim();
 }
 
 export function buildSemanticCacheKey(params: {
@@ -18,11 +14,12 @@ export function buildSemanticCacheKey(params: {
   model: string;
   promptVersion: string;
   prompt: string;
+  provenance?: string;
 }): string {
   const normalized = normalizePromptForCache(params.prompt);
   return crypto
     .createHash("sha256")
-    .update(`${params.serviceName}|${params.model}|${params.promptVersion}|${normalized}`)
+    .update(JSON.stringify([params.serviceName, params.model, params.promptVersion, params.provenance, normalized]))
     .digest("hex");
 }
 

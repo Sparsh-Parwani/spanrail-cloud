@@ -22,6 +22,7 @@ export interface SpanrailConfig {
   requestTimeoutMs?: number;
   headers?: Record<string, string>;
   fetch?: typeof globalThis.fetch;
+  onDeliveryError?: (result: FlushResult) => void;
 }
 
 export interface StartTraceOptions {
@@ -147,6 +148,7 @@ export interface InlineGuardrailOptions {
 export interface TraceHandle {
   readonly externalTraceId: string;
   readonly rootSpanId: string;
+  elapsedMs(): number;
   span(input: SpanInput): string;
   end(options?: EndTraceOptions): WireTracePayload;
 }
@@ -159,6 +161,7 @@ export interface SpanrailClient {
   shutdown(): Promise<FlushResult>;
   pendingCount(): number;
   droppedCount(): number;
+  deliveryFailureCount(): number;
   guardTool<TArgs extends Record<string, unknown>, TResult>(
     toolName: string,
     execute: (args: TArgs) => Promise<TResult> | TResult,

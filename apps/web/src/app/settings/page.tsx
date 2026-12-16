@@ -20,7 +20,7 @@ export default async function SettingsPage() {
 
   return (
     <AppShell initialShell={shellData}>
-      <SettingsWorkbench initialData={initialData} />
+      <SettingsWorkbench key={JSON.stringify(initialData)} initialData={initialData} />
     </AppShell>
   );
 }

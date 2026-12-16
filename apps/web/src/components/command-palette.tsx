@@ -33,6 +33,8 @@ export function CommandPalette() {
     shell,
     pendingCount,
   } = useWorkspaceLive();
+  const canMutate = shell.workspace.kind === "sandbox" || (shell.workspace.kind === "org" && shell.workspace.role !== "viewer");
+  const canEditPolicy = shell.workspace.kind === "sandbox" || (shell.workspace.kind === "org" && ["owner", "admin"].includes(shell.workspace.role));
 
   const navigate = (href: string) => {
     setCommandOpen(false);
@@ -66,7 +68,7 @@ export function CommandPalette() {
               tokensIn: 940,
               tokensOut: 214,
               confidenceBps: 9480,
-              tags: ["sdk-quickstart", "cmdk"],
+              tags: ["example_simulation", "sdk-quickstart", "cmdk"],
               spans: [
                 {
                   name: "guardrail.pii_policy_scan",
@@ -103,7 +105,7 @@ export function CommandPalette() {
         return;
       }
       await queryClient.invalidateQueries({ queryKey: ["traces"] });
-      toast.success("Ingested live trace via POST /api/v1/traces", {
+      toast.success("Ingested example telemetry via POST /api/v1/traces", {
         description: `${data.externalTraceIds?.[0] ?? "Trace"} · ${data.redactionsApplied ?? 0} PII fields redacted inline`,
       });
       router.push("/");
@@ -121,6 +123,7 @@ export function CommandPalette() {
           className="fixed left-1/2 top-[12vh] z-50 w-[calc(100vw-24px)] max-w-[560px] -translate-x-1/2 overflow-hidden rounded-xl border border-[var(--border-hover)] bg-[var(--bg-surface-solid)] overscroll-contain"
         >
           <Command
+            label="Workspace commands"
             className="flex flex-col"
             onKeyDown={(e) => {
               if (e.key === "Escape") {
@@ -131,6 +134,7 @@ export function CommandPalette() {
             <div className="flex items-center gap-2.5 border-b border-[var(--border-whisper)] px-3.5 py-2.5">
               <Search className="h-4 w-4 shrink-0 text-[var(--ink-secondary)]" aria-hidden="true" />
               <Command.Input
+                aria-label="Search workspace commands"
                 autoFocus
                 placeholder="Jump to view or run a workspace action…"
                 className="w-full bg-transparent text-[16px] text-[var(--ink-primary)] placeholder:text-[var(--ink-muted)] sm:text-[13px]"
@@ -225,6 +229,7 @@ export function CommandPalette() {
               >
                 <Command.Item
                   value="Run HITL agent refund 1420 demo"
+                  disabled={!canMutate}
                   onSelect={() => void triggerAgent("refund_1420")}
                   className="flex min-h-[44px] cursor-pointer items-center justify-between rounded-md px-2.5 py-2 text-[13px] text-[var(--ink-primary)] data-[selected=true]:bg-[var(--bg-raised)] [@media(pointer:fine)]:min-h-9"
                 >
@@ -238,6 +243,7 @@ export function CommandPalette() {
                 </Command.Item>
                 <Command.Item
                   value="Run HITL agent SQL write production"
+                  disabled={!canMutate}
                   onSelect={() => void triggerAgent("sql_write_prod")}
                   className="flex min-h-[44px] cursor-pointer items-center justify-between rounded-md px-2.5 py-2 text-[13px] text-[var(--ink-primary)] data-[selected=true]:bg-[var(--bg-raised)] [@media(pointer:fine)]:min-h-9"
                 >
@@ -248,18 +254,20 @@ export function CommandPalette() {
                   <span className="font-mono text-[11px] text-[var(--ink-secondary)]">sql-analyst</span>
                 </Command.Item>
                 <Command.Item
-                  value="Send test trace via @spanrail/sdk"
+                  value="Send example telemetry"
+                  disabled={!canMutate}
                   onSelect={() => void sendTestTrace()}
                   className="flex min-h-[44px] cursor-pointer items-center justify-between rounded-md px-2.5 py-2 text-[13px] text-[var(--ink-primary)] data-[selected=true]:bg-[var(--bg-raised)] [@media(pointer:fine)]:min-h-9"
                 >
                   <span className="flex items-center gap-2.5">
                     <Send className="h-4 w-4 shrink-0 text-[var(--status-pass)]" />
-                    <span>Send test trace via @spanrail/sdk</span>
+                    <span>Send example telemetry</span>
                   </span>
                   <span className="font-mono text-[11px] text-[var(--ink-secondary)]">POST /v1/traces</span>
                 </Command.Item>
                 <Command.Item
                   value="Toggle simulated server failure rollback test"
+                  disabled={!canEditPolicy}
                   onSelect={() => {
                     setCommandOpen(false);
                     void togglePolicyField("simFailureMode", !policy.simFailureMode);

@@ -1,5 +1,7 @@
 "use client";
 
+import { invokeAction } from "@/lib/action-transport";
+import { useQueryClient } from "@tanstack/react-query";
 import { Switch } from "@base-ui/react/switch";
 import {
   AlertTriangle,
@@ -12,7 +14,6 @@ import {
   Users,
 } from "lucide-react";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
 import { useState } from "react";
 import { toast } from "sonner";
 import {
@@ -49,7 +50,7 @@ export interface SettingsInitialData {
 }
 
 export function SettingsWorkbench({ initialData }: { initialData: SettingsInitialData }) {
-  const router = useRouter();
+  const queryClient = useQueryClient();
   const { shell, policy, togglePolicyField, updatePolicyLocal } = useWorkspaceLive();
 
   const isOrg = shell.workspace.kind === "org";
@@ -70,6 +71,13 @@ export function SettingsWorkbench({ initialData }: { initialData: SettingsInitia
 
   const [apiKeys, setApiKeys] = useState(initialData.apiKeys);
   const [members, setMembers] = useState(initialData.members);
+  const [savedData, setSavedData] = useState(initialData);
+  if (savedData !== initialData) {
+    setSavedData(initialData);
+    setApiKeys(initialData.apiKeys);
+    setMembers(initialData.members);
+    setWebhookSecret(initialData.webhookSigningSecret);
+  }
   const [keyName, setKeyName] = useState("");
   const [creatingKey, setCreatingKey] = useState(false);
   const [revealedKey, setRevealedKey] = useState<{ name: string; rawKey: string } | null>(null);
@@ -85,10 +93,10 @@ export function SettingsWorkbench({ initialData }: { initialData: SettingsInitia
       hitlMinConfidenceBps: minConfDraft,
     });
 
-    const res = await updateGuardrailPolicyAction({
+    const res = await invokeAction(() => updateGuardrailPolicyAction({
       hitlSpendThresholdCents: spendCentsDraft,
       hitlMinConfidenceBps: minConfDraft,
-    });
+    }));
     setSavingThresholds(false);
 
     if (!res.ok) {
@@ -107,10 +115,10 @@ export function SettingsWorkbench({ initialData }: { initialData: SettingsInitia
     e.preventDefault();
     if (!isAdmin || creatingKey) return;
     setCreatingKey(true);
-    const res = await createOrgApiKeyAction({
+    const res = await invokeAction(() => createOrgApiKeyAction({
       name: keyName.trim() || "Production agent SDK",
       expiresInDays: 90,
-    });
+    }));
     setCreatingKey(false);
 
     if (!res.ok) {
@@ -141,7 +149,7 @@ export function SettingsWorkbench({ initialData }: { initialData: SettingsInitia
     const prevKeys = apiKeys;
     setApiKeys((curr) => curr.filter((k) => k.id !== keyId));
 
-    const res = await revokeOrgApiKeyAction({ keyId });
+    const res = await invokeAction(() => revokeOrgApiKeyAction({ keyId }));
     if (!res.ok) {
       setApiKeys(prevKeys);
       toast.error("Failed to revoke API key", { description: res.error });
@@ -160,7 +168,7 @@ export function SettingsWorkbench({ initialData }: { initialData: SettingsInitia
       curr.map((m) => (m.memberId === memberId ? { ...m, role } : m))
     );
 
-    const res = await updateOrgMemberRoleAction({ memberId, role });
+    const res = await invokeAction(() => updateOrgMemberRoleAction({ memberId, role }));
     if (!res.ok) {
       setMembers(prevMembers);
       toast.error("Role update rejected", { description: res.error });
@@ -181,9 +189,12 @@ export function SettingsWorkbench({ initialData }: { initialData: SettingsInitia
   };
 
   const handleSignOut = async () => {
-    await authClient.signOut();
-    router.push("/");
-    router.refresh();
+    const result = await authClient.signOut();
+    if (result.error) { toast.error("Sign out failed. Try again."); return; }
+    await queryClient.cancelQueries();
+    queryClient.clear();
+    // Cross the auth boundary with a fresh document, discarding cached RSC shells.
+    window.location.replace("/api/sandbox/bootstrap?next=%2F");
   };
 
   return (
@@ -240,7 +251,7 @@ export function SettingsWorkbench({ initialData }: { initialData: SettingsInitia
                 },
                 {
                   key: "semanticCacheEnabled",
-                  title: "Semantic cache gate",
+                  title: "Exact prompt cache gate",
                   desc: "Short-circuits repeated LLM planning calls via tenant-scoped semantic_cache_entries while preserving HITL spend/confidence gates.",
                   checked: policy.semanticCacheEnabled,
                 },
@@ -373,7 +384,7 @@ export function SettingsWorkbench({ initialData }: { initialData: SettingsInitia
                 disabled={rotatingWebhookSecret}
                 onClick={async () => {
                   setRotatingWebhookSecret(true);
-                  const res = await rotateWebhookSigningSecretAction();
+                  const res = await invokeAction(() => rotateWebhookSigningSecretAction());
                   setRotatingWebhookSecret(false);
                   if (!res.ok) {
                     toast.error(res.error);

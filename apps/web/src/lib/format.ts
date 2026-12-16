@@ -20,6 +20,7 @@ const absDateFormatter = new Intl.DateTimeFormat("en-US", {
   hour: "2-digit",
   minute: "2-digit",
   hour12: false,
+  timeZone: "UTC",
 });
 
 const relativeFormatter = new Intl.RelativeTimeFormat("en", { numeric: "auto", style: "narrow" });
@@ -49,9 +50,10 @@ export function formatConfidence(bps: number): string {
   return `${(bps / 100).toFixed(1)}%`;
 }
 
-export function formatTimestamp(iso: string, nowMs = Date.now()): string {
+export function formatTimestamp(iso: string, nowMs?: number): string {
   const ts = Date.parse(iso);
   if (!Number.isFinite(ts)) return iso;
+  if (nowMs === undefined) return `${absDateFormatter.format(new Date(ts))} UTC`;
   const diffSec = Math.round((ts - nowMs) / 1000);
   const absSec = Math.abs(diffSec);
 
@@ -115,7 +117,7 @@ export function getGuardrailLabel(hit: string | null): string | null {
     case "spend_gate":
       return "Spend gate";
     case "semantic_cache":
-      return "Semantic cache";
+      return "Exact prompt cache";
     case "hitl_pause":
       return "HITL gate";
     default:

@@ -1,8 +1,8 @@
 "use client";
 
+import { useQueryClient } from "@tanstack/react-query";
 import { Github, Loader2 } from "lucide-react";
 import Link from "next/link";
-import { useRouter } from "next/navigation";
 import { useRef, useState } from "react";
 import { authClient } from "@/lib/auth-client";
 import { sanitizeCallbackUrl } from "@/lib/permissions";
@@ -16,16 +16,14 @@ export function AuthCard({
   githubEnabled: boolean;
   callbackUrl: string;
 }) {
-  const router = useRouter();
+  const queryClient = useQueryClient();
   const safeNext = sanitizeCallbackUrl(callbackUrl, "/");
 
-  const [name, setName] = useState("");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
 
-  const nameRef = useRef<HTMLInputElement | null>(null);
   const emailRef = useRef<HTMLInputElement | null>(null);
   const passwordRef = useRef<HTMLInputElement | null>(null);
 
@@ -33,11 +31,6 @@ export function AuthCard({
     e.preventDefault();
     setError(null);
 
-    if (mode === "sign-up" && name.trim().length < 2) {
-      setError("Enter your name (at least 2 characters).");
-      nameRef.current?.focus();
-      return;
-    }
     if (!email.includes("@")) {
       setError("Enter a valid work email address.");
       emailRef.current?.focus();
@@ -51,19 +44,6 @@ export function AuthCard({
 
     setPending(true);
     try {
-      if (mode === "sign-up") {
-        const res = await authClient.signUp.email({
-          name: name.trim(),
-          email: email.trim(),
-          password,
-          callbackURL: safeNext,
-        });
-        if (res.error) {
-          setError(res.error.message || "Unable to create account.");
-          setPending(false);
-          return;
-        }
-      } else {
         const res = await authClient.signIn.email({
           email: email.trim(),
           password,
@@ -74,10 +54,11 @@ export function AuthCard({
           setPending(false);
           return;
         }
-      }
 
-      router.push(safeNext);
-      router.refresh();
+      await queryClient.cancelQueries();
+      queryClient.clear();
+      // A new identity must not reuse the previous workspace's router cache.
+      window.location.replace(safeNext);
     } catch {
       setError("Authentication request failed. Check your connection and try again.");
       setPending(false);
@@ -124,22 +105,7 @@ export function AuthCard({
           </div>
         ) : null}
 
-        <form onSubmit={(e) => void handleSubmit(e)} className="mt-5 space-y-3.5" noValidate>
-          {mode === "sign-up" ? (
-            <label className="block space-y-1">
-              <span className="text-[12px] font-medium text-[var(--ink-secondary)]">Full name</span>
-              <input
-                ref={nameRef}
-                type="text"
-                name="name"
-                autoComplete="name"
-                value={name}
-                onChange={(e) => setName(e.target.value)}
-                required
-                className="min-h-[44px] w-full rounded-md border border-[var(--border-whisper)] bg-[var(--bg-subtle)] px-3 text-[16px] text-[var(--ink-primary)] sm:text-[14px]"
-              />
-            </label>
-          ) : null}
+        {mode === "sign-in" ? <form onSubmit={(e) => void handleSubmit(e)} className="mt-5 space-y-3.5" noValidate>
 
           <label className="block space-y-1">
             <span className="text-[12px] font-medium text-[var(--ink-secondary)]">Email</span>
@@ -182,8 +148,11 @@ export function AuthCard({
             {pending ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" /> : null}
             <span>{mode === "sign-in" ? "Sign in" : "Create workspace"}</span>
           </button>
-        </form>
+        </form> : <p className="mt-5 text-[13px] text-[var(--ink-secondary)]">Create your workspace with GitHub. New password accounts are disabled.</p>}
 
+        <p className="mt-4 text-[13px] text-[var(--ink-secondary)]">
+          GitHub manages recovery for new accounts. Legacy password sign-in remains available; this portfolio has no email verification or password reset service. Do not create a second account expecting access to an existing organization.
+        </p>
         {githubEnabled ? (
           <div className="mt-4 border-t border-[var(--border-whisper)] pt-4">
             <button

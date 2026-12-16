@@ -7,18 +7,15 @@ import { consumeRateLimitBucket } from "@/dal/sandbox";
 export const maxDuration = 60;
 export const dynamic = "force-dynamic";
 
+// Best-effort per-process cap; durable reconnect limits apply across instances.
 const MAX_CONCURRENT_STREAMS_PER_TENANT = 4;
 const activeStreamsByTenant = new Map<string, number>();
 
-function parseCursorHeader(raw: string | null): { seq: number; updatedAtMs: number } {
-  if (!raw) return { seq: 0, updatedAtMs: 0 };
-  const [seqPart, tsPart] = raw.split(":");
-  const seq = Number.parseInt(seqPart ?? "0", 10);
-  const updatedAtMs = Number.parseInt(tsPart ?? "0", 10);
-  return {
-    seq: Number.isFinite(seq) && seq >= 0 ? seq : 0,
-    updatedAtMs: Number.isFinite(updatedAtMs) && updatedAtMs >= 0 ? updatedAtMs : 0,
-  };
+// v2 IDs represent committed per-tenant change order. Legacy composite IDs replay.
+function parseCursorHeader(raw: string | null): number {
+  if (!raw?.startsWith("v2:")) return 0;
+  const value = Number(raw.slice(3));
+  return Number.isSafeInteger(value) && value >= 0 ? value : 0;
 }
 
 export async function GET(request: NextRequest) {
@@ -107,21 +104,16 @@ export async function GET(request: NextRequest) {
 
       safeEnqueue("retry: 1500\n\n");
 
-      let maxSeq = initialCursor.seq;
-      let maxUpdatedAtMs = initialCursor.updatedAtMs;
+      let maxSeq = initialCursor;
       const startedMs = Date.now();
       let lastKeepaliveMs = startedMs;
       let idlePollMs = 1000;
 
       try {
-        if (maxSeq === 0 && maxUpdatedAtMs === 0) {
+        if (maxSeq === 0) {
           const initialList = await listHitlCheckpoints(activeCtx, { state: "all", limit: 50 });
-          for (const item of initialList) {
-            maxSeq = Math.max(maxSeq, item.seq);
-            maxUpdatedAtMs = Math.max(maxUpdatedAtMs, Date.parse(item.updatedAt) || 0);
-          }
           safeEnqueue(
-            `id: ${maxSeq}:${maxUpdatedAtMs}\nevent: snapshot\ndata: ${JSON.stringify({
+            `event: snapshot\ndata: ${JSON.stringify({
               checkpoints: initialList,
             })}\n\n`
           );
@@ -131,18 +123,17 @@ export async function GET(request: NextRequest) {
           await new Promise((resolve) => setTimeout(resolve, idlePollMs));
           if (closed || abortSignal.aborted) break;
 
-          const deltas = await getHitlCheckpointsDelta(activeCtx, maxSeq, maxUpdatedAtMs);
+          const deltas = await getHitlCheckpointsDelta(activeCtx, maxSeq);
           if (deltas.length > 0) {
-            idlePollMs = 1000;
+            idlePollMs = deltas.length === 50 ? 0 : 1000;
             for (const item of deltas) {
-              maxSeq = Math.max(maxSeq, item.seq);
-              const ts = Date.parse(item.updatedAt) || 0;
-              maxUpdatedAtMs = Math.max(maxUpdatedAtMs, ts);
+              if (closed || abortSignal.aborted) break;
               safeEnqueue(
-                `id: ${maxSeq}:${maxUpdatedAtMs}\nevent: checkpoint_upsert\ndata: ${JSON.stringify(
+                `id: v2:${item.changeSeq}\nevent: checkpoint_upsert\ndata: ${JSON.stringify(
                   item
                 )}\n\n`
               );
+              if (!closed) maxSeq = item.changeSeq;
             }
           } else {
             // Back off idle Neon polling 1s -> 2s -> 4s when queue is quiet

@@ -35,5 +35,11 @@ describe("RBAC permissions & open-redirect sanitizer", () => {
     expect(sanitizeCallbackUrl("https://evil.example/phish")).toBe("/");
     expect(sanitizeCallbackUrl("//evil.example/phish")).toBe("/");
     expect(sanitizeCallbackUrl("/api/sandbox/bootstrap")).toBe("/");
+    for (const control of ["\n", "\r", "\t", "\\", "\u0000"]) {
+      expect(sanitizeCallbackUrl(`/${control}/evil.example`)).toBe("/");
+      const encoded = control.charCodeAt(0).toString(16).padStart(2, "0");
+      expect(sanitizeCallbackUrl(decodeURIComponent(`/%${encoded}/evil.example`))).toBe("/");
+    }
+    expect(sanitizeCallbackUrl("/safe/../hitl?checkpoint=abc#review")).toBe("/hitl?checkpoint=abc#review");
   });
 });

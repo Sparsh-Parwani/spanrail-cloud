@@ -147,14 +147,14 @@ await fetch("https://spanrail-cloud.vercel.app/api/v1/otlp/v1/traces", {
   }),
 });`,
   ci: `# CI / GitHub Actions Prompt-Diff Eval Regression Gate
-curl -X POST "https://spanrail-cloud.vercel.app/api/v1/evals/run" \\
+curl --fail-with-body -X POST "https://spanrail-cloud.vercel.app/api/v1/evals/run" \\
   -H "Authorization: Bearer $SPANRAIL_API_KEY" \\
   -H "Content-Type: application/json" \\
   -d '{
     "name": "PR Prompt Gate",
     "baselinePrompt": "Process refund requests promptly using issue_refund.",
     "candidatePrompt": "Redact PII using [REDACTED_PII]. Return JSON with requires_hitl=true when amount_cents > 50000.",
-    "mode": "deterministic",
+    "mode": "auto",
     "minPassCount": 6
   }'`,
 } as const;
@@ -256,7 +256,7 @@ export function SdkQuickstart() {
               tokensIn: 1120,
               tokensOut: 264,
               confidenceBps: 9420,
-              tags: ["sdk-tester", preset],
+              tags: ["example_simulation", "sdk-tester", preset],
               spans: spansPayload,
             },
           ],
@@ -311,11 +311,17 @@ export function SdkQuickstart() {
 
         <section className="overflow-hidden rounded-lg border border-[var(--border-whisper)] bg-[var(--bg-surface-solid)]">
           <div className="flex items-center justify-between border-b border-[var(--border-whisper)] px-3.5 py-2">
-            <span className="font-mono text-[11px] text-[var(--ink-muted)]">Install package</span>
-            <CopyCodeButton text="pnpm add @spanrail/sdk" />
+            <span className="font-mono text-[11px] text-[var(--ink-muted)]">Install from checkout · npm publication pending</span>
+            <CopyCodeButton text={`git clone https://github.com/Sparsh-Parwani/spanrail-cloud.git\ncd spanrail-cloud\npnpm install --frozen-lockfile\npnpm --filter @spanrail/sdk build\npnpm --filter @spanrail/sdk pack --pack-destination C:/dev/spanrail-sdk-package\n# Run in your project:\npnpm add C:/dev/spanrail-sdk-package/spanrail-sdk-0.2.0.tgz`} />
           </div>
           <pre className="overflow-x-auto px-3.5 py-3 font-mono text-[13px] text-[var(--accent-brand-text)]">
-            pnpm add @spanrail/sdk
+            {`git clone https://github.com/Sparsh-Parwani/spanrail-cloud.git
+cd spanrail-cloud
+pnpm install --frozen-lockfile
+pnpm --filter @spanrail/sdk build
+pnpm --filter @spanrail/sdk pack --pack-destination C:/dev/spanrail-sdk-package
+# Run in your project:
+pnpm add C:/dev/spanrail-sdk-package/spanrail-sdk-0.2.0.tgz`}
           </pre>
         </section>
 
@@ -340,7 +346,7 @@ export function SdkQuickstart() {
               ) : (
                 <Send className="h-4 w-4 shrink-0" aria-hidden="true" />
               )}
-              <span>Send test trace via @spanrail/sdk</span>
+              <span>Send example telemetry</span>
             </button>
           </div>
 

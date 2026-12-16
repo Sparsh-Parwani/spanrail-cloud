@@ -76,6 +76,7 @@ export async function POST(request: NextRequest) {
     const result = await ingestTraceBatch({
       target,
       rawPayload: mapped,
+      incremental: true,
       idempotencyKey,
     });
 

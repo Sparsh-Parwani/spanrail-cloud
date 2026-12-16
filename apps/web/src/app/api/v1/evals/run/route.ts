@@ -98,7 +98,8 @@ export async function POST(request: NextRequest) {
           };
         }
       },
-      request.signal
+      request.signal,
+      { requireProvider: true }
     );
 
     if (emittedError) {
@@ -106,6 +107,7 @@ export async function POST(request: NextRequest) {
       return NextResponse.json(
         {
           ok: false,
+          passed: false,
           code: errInfo.code ?? "EVAL_ERROR",
           error: errInfo.error ?? "Evaluation provider error.",
         },
@@ -115,14 +117,17 @@ export async function POST(request: NextRequest) {
 
     if (!run) {
       return NextResponse.json(
-        { ok: false, error: "Evaluation aborted or did not complete." },
+        { ok: false, passed: false, error: "Evaluation aborted or did not complete." },
         { status: 400 }
       );
     }
 
     revalidateTag(`evals:${orgCtx.tenantKey}`, { expire: 0 });
     const threshold = parsed.data.minPassCount ?? run.casesTotal;
-    const passed = run.casesPassedCandidate >= threshold;
+    const passed = run.status === "completed" && run.mode !== "deterministic_replay" &&
+      run.casesTotal > 0 && run.results.length === run.casesTotal &&
+      run.results.every((result) => result.provenance === "provider") &&
+      run.casesPassedCandidate >= threshold;
 
     return NextResponse.json(
       {

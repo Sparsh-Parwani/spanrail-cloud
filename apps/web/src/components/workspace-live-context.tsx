@@ -1,7 +1,8 @@
 "use client";
 
+import { invokeAction } from "@/lib/action-transport";
 import { useQueryClient } from "@tanstack/react-query";
-import { usePathname } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import {
   createContext,
   useCallback,
@@ -33,6 +34,7 @@ interface WorkspaceLiveContextValue {
     nextValue: boolean
   ) => Promise<void>;
   updatePolicyLocal: (next: GuardrailPolicyConfig) => void;
+  reconcile: () => Promise<boolean>;
   commandOpen: boolean;
   setCommandOpen: React.Dispatch<React.SetStateAction<boolean>>;
 }
@@ -61,6 +63,7 @@ export function WorkspaceLiveProvider({
   children: React.ReactNode;
 }) {
   const pathname = usePathname();
+  const router = useRouter();
   const queryClient = useQueryClient();
   const [checkpoints, setCheckpoints] = useState<HitlCheckpointDto[]>(
     initialShell.initialCheckpoints
@@ -72,6 +75,31 @@ export function WorkspaceLiveProvider({
   const [isRunningAgent, setIsRunningAgent] = useState(false);
   const [commandOpen, setCommandOpen] = useState(false);
 
+  const reconcile = useCallback(async () => {
+    try {
+      const response = await fetch("/api/workspace", { cache: "no-store" });
+      if (!response.ok) throw new Error("Workspace refresh failed");
+      const saved = await response.json() as WorkspaceShellData;
+      setPolicy(saved.policy);
+      setCheckpoints(saved.initialCheckpoints);
+      return true;
+    } catch {
+      toast.error("Saved state could not be refreshed. Reload before another write.");
+      return false;
+    }
+  }, []);
+
+  useEffect(() => {
+    const recover = () => { void (async () => {
+      await reconcile();
+      await queryClient.invalidateQueries();
+      router.refresh();
+    })(); };
+    window.addEventListener("spanrail:unknown-write", recover);
+    return () => window.removeEventListener("spanrail:unknown-write", recover);
+  }, [reconcile, queryClient, router]);
+
+  const policyWrite = useRef(false);
   const policyRef = useRef(policy);
   useEffect(() => {
     policyRef.current = policy;
@@ -159,7 +187,7 @@ export function WorkspaceLiveProvider({
         const res = await fetch("/api/agent/run", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ scenario, mode: "auto" }),
+          body: JSON.stringify({ scenario, mode: "deterministic" }),
         });
 
         const data = (await res.json()) as {
@@ -184,7 +212,7 @@ export function WorkspaceLiveProvider({
 
         const modeLabel =
           data.cacheHit
-            ? "Semantic cache hit ($0 LLM)"
+            ? "Exact prompt cache hit ($0 LLM)"
             : data.modeUsed === "live_gemini"
               ? "Live Gemini"
               : data.modeUsed?.startsWith("byok_")
@@ -200,6 +228,8 @@ export function WorkspaceLiveProvider({
           }
         );
 
+        await reconcile();
+        if (data.checkpointId) router.push(`/hitl?checkpoint=${data.checkpointId}`);
         return { traceId: data.traceId, checkpointId: data.checkpointId ?? null };
       } catch {
         toast.error("Network error while dispatching demo agent.");
@@ -208,7 +238,7 @@ export function WorkspaceLiveProvider({
         setIsRunningAgent(false);
       }
     },
-    [isRunningAgent, queryClient]
+    [isRunningAgent, queryClient, reconcile, router]
   );
 
   const togglePolicyField = useCallback(
@@ -223,10 +253,18 @@ export function WorkspaceLiveProvider({
       async function runAttempt(): Promise<void> {
         const previous = policyRef.current;
         const optimistic: GuardrailPolicyConfig = { ...previous, [field]: nextValue };
+        if (policyWrite.current) return;
+        policyWrite.current = true;
         setPolicy(optimistic);
 
-        const res = await updateGuardrailPolicyAction({ [field]: nextValue });
+        const res = await invokeAction(() => updateGuardrailPolicyAction({ [field]: nextValue }));
+        policyWrite.current = false;
         if (!res.ok) {
+          if (res.code === "TRANSPORT_UNKNOWN") {
+            toast.error(res.error);
+            await reconcile();
+            return;
+          }
           setPolicy(previous);
           toast.error("Policy change rolled back", {
             description: res.error,
@@ -255,7 +293,7 @@ export function WorkspaceLiveProvider({
 
       await runAttempt();
     },
-    []
+    [reconcile]
   );
 
   // Global keyboard shortcuts: Cmd/Ctrl+K (Command Palette), Alt+N (New HITL agent run via event.code)
@@ -285,6 +323,7 @@ export function WorkspaceLiveProvider({
   const value = useMemo<WorkspaceLiveContextValue>(
     () => ({
       shell: initialShell,
+      reconcile,
       checkpoints,
       pendingCount,
       sseStatus: effectiveSseStatus,
@@ -299,6 +338,7 @@ export function WorkspaceLiveProvider({
     }),
     [
       initialShell,
+      reconcile,
       checkpoints,
       pendingCount,
       effectiveSseStatus,

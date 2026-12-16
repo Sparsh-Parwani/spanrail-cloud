@@ -5,3 +5,7 @@ packages:
 allowBuilds:
   esbuild: true
   sharp: true
+# Drizzle's deprecated loader uses only transform/build APIs. Keep its esbuild
+# patched; migration generation and all builds verify this scoped override.
+overrides:
+  '@esbuild-kit/core-utils>esbuild': '0.25.12'

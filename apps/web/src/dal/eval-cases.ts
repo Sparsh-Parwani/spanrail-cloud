@@ -47,7 +47,7 @@ export async function listCustomEvalCases(ctx: WorkspaceContext): Promise<Custom
         ? eq(evalTestCases.orgId, ctx.orgId)
         : eq(evalTestCases.sandboxId, ctx.sandboxId)
     )
-    .orderBy(desc(evalTestCases.createdAt))
+    .orderBy(desc(evalTestCases.createdAt), desc(evalTestCases.id))
     .limit(24);
 
   return rows.map((r) => ({

@@ -141,6 +141,10 @@ export function createSpanrail(config: SpanrailConfig): SpanrailClient {
 
   const queue: WireTracePayload[] = [];
   let droppedTotal = 0;
+  let deliveryFailures = 0;
+  let inFlightCount = 0;
+  let retryBatch: { traces: WireTracePayload[]; key: string } | null = null;
+  const runTrackers = new WeakMap<TraceHandle, ReturnType<typeof createInlineLoopTracker>>();
   let timer: ReturnType<typeof setInterval> | null = null;
   let closed = false;
   let activeFlushPromise: Promise<FlushResult> | null = null;
@@ -154,12 +158,11 @@ export function createSpanrail(config: SpanrailConfig): SpanrailClient {
     };
   }
 
-  async function sendBatch(batch: WireTracePayload[]): Promise<FlushResult> {
+  async function sendBatch(batch: WireTracePayload[], idempotencyKey: string): Promise<FlushResult> {
     if (batch.length === 0) {
       return { sent: 0, failed: 0, dropped: droppedTotal, attempts: 0, idempotencyKey: null };
     }
 
-    const idempotencyKey = `sr_batch_${generateUuid()}`;
     const body = JSON.stringify({ traces: batch });
     const headers = buildAuthHeaders({ "Idempotency-Key": idempotencyKey });
 
@@ -246,7 +249,7 @@ export function createSpanrail(config: SpanrailConfig): SpanrailClient {
   }
 
   async function drainQueue(): Promise<FlushResult> {
-    if (queue.length === 0) {
+    if (queue.length === 0 && !retryBatch) {
       return { sent: 0, failed: 0, dropped: droppedTotal, attempts: 0, idempotencyKey: null };
     }
 
@@ -258,11 +261,12 @@ export function createSpanrail(config: SpanrailConfig): SpanrailClient {
       idempotencyKey: null,
     };
 
-    while (queue.length > 0) {
-      const batch: WireTracePayload[] = [];
+    while (queue.length > 0 || retryBatch) {
+      const batch: WireTracePayload[] = retryBatch?.traces ?? [];
+      const batchKey = retryBatch?.key ?? `sr_batch_${generateUuid()}`;
       let batchBytes = 32;
 
-      while (queue.length > 0 && batch.length < batchSize) {
+      while (!retryBatch && queue.length > 0 && batch.length < batchSize) {
         const nextItem = queue[0];
         if (!nextItem) break;
         const itemBytes = utf8ByteLength(JSON.stringify(nextItem));
@@ -274,7 +278,10 @@ export function createSpanrail(config: SpanrailConfig): SpanrailClient {
         batchBytes += itemBytes;
       }
 
-      const res = await sendBatch(batch);
+      inFlightCount = batch.length;
+      retryBatch = null;
+      const res = await sendBatch(batch, batchKey);
+      inFlightCount = 0;
       totalResult.sent += res.sent;
       totalResult.failed += res.failed;
       totalResult.attempts += res.attempts;
@@ -282,6 +289,15 @@ export function createSpanrail(config: SpanrailConfig): SpanrailClient {
       totalResult.status = res.status;
       if (res.error) {
         totalResult.error = res.error;
+        deliveryFailures += res.failed;
+        if (res.status === undefined || isRetryableStatus(res.status)) {
+          retryBatch = { traces: batch, key: batchKey };
+        } else {
+          droppedTotal += res.failed;
+        }
+        try { config.onDeliveryError?.(res); } catch { /* Telemetry callbacks cannot interrupt delivery. */ }
+        if (!config.onDeliveryError && typeof console !== "undefined") console.warn("[@spanrail/sdk] telemetry delivery failed", { status: res.status, failed: res.failed, retained: Boolean(retryBatch) });
+        break;
       }
     }
 
@@ -307,7 +323,7 @@ export function createSpanrail(config: SpanrailConfig): SpanrailClient {
 
   if (flushIntervalMs > 0 && typeof setInterval === "function") {
     timer = setInterval(() => {
-      if (queue.length > 0 && !activeFlushPromise) {
+      if ((queue.length > 0 || retryBatch) && !activeFlushPromise) {
         void flush();
       }
     }, flushIntervalMs);
@@ -315,8 +331,9 @@ export function createSpanrail(config: SpanrailConfig): SpanrailClient {
   }
 
   function enqueue(trace: WireTracePayload): void {
-    if (closed) return;
-    if (queue.length >= maxQueueSize) {
+    if (closed) { droppedTotal += 1; return; }
+    if (queue.length + inFlightCount + (retryBatch?.traces.length ?? 0) >= maxQueueSize) {
+      if (!queue.length) { droppedTotal += 1; return; }
       queue.shift();
       droppedTotal += 1;
     }
@@ -343,12 +360,14 @@ export function createSpanrail(config: SpanrailConfig): SpanrailClient {
     const handle: TraceHandle = {
       externalTraceId,
       rootSpanId,
+      elapsedMs: () => Math.max(0, Date.now() - startClockMs),
       span(input: SpanInput): string {
+        if (ended) throw new Error("Cannot add a span after its trace ended.");
         const spanId = input.id ?? generateUuid();
         const computedOffset =
           typeof input.startOffsetMs === "number"
             ? Math.max(0, Math.round(input.startOffsetMs))
-            : Math.max(0, Date.now() - startClockMs);
+            : Math.max(0, Date.now() - startClockMs - input.durationMs);
 
         const otelOperation =
           input.kind === "tool"
@@ -383,10 +402,12 @@ export function createSpanrail(config: SpanrailConfig): SpanrailClient {
           throw new Error(`Trace ${externalTraceId} has already been ended.`);
         }
         ended = true;
+        runTrackers.delete(handle);
 
         const totalLatencyMs = Math.max(
           1,
-          Math.round(endOptions?.latencyMs ?? Date.now() - startClockMs)
+          Math.round(endOptions?.latencyMs ?? Date.now() - startClockMs),
+          ...traceSpans.map((span) => span.startOffsetMs + span.durationMs)
         );
         const aggregatedTokensIn =
           endOptions?.tokensIn ?? traceSpans.reduce((sum, s) => sum + s.tokensIn, 0);
@@ -452,13 +473,14 @@ export function createSpanrail(config: SpanrailConfig): SpanrailClient {
     execute: (args: TArgs) => Promise<TResult> | TResult,
     options?: InlineGuardrailOptions
   ): (args: TArgs) => Promise<TResult> {
-    const tracker = createInlineLoopTracker({
-      maxIdenticalToolCalls: options?.maxIdenticalToolCalls,
-      maxSameToolCalls: options?.maxSameToolCalls,
-      detectPingPong: options?.detectPingPong,
-    });
 
     return async (rawArgs: TArgs): Promise<TResult> => {
+      // A trace is the run boundary. Unscoped wrappers have no cross-request history.
+      let tracker = options?.trace ? runTrackers.get(options.trace) : undefined;
+      if (!tracker) {
+        tracker = createInlineLoopTracker(options);
+        if (options?.trace) runTrackers.set(options.trace, tracker);
+      }
       // 1. In-process pre-execution PII redaction
       const sanitizedArgs =
         options?.redactPii !== false
@@ -635,8 +657,9 @@ export function createSpanrail(config: SpanrailConfig): SpanrailClient {
     flush,
     flushWaitUntil,
     shutdown,
-    pendingCount: () => queue.length,
+    pendingCount: () => queue.length + (retryBatch?.traces.length ?? 0),
     droppedCount: () => droppedTotal,
+    deliveryFailureCount: () => deliveryFailures,
     guardTool,
     createGuardrailMiddleware,
     requestApproval,
@@ -653,20 +676,23 @@ export function createAISDKLifecycleObserver(
   trace: TraceHandle,
   options?: { model?: string; costEstimator?: (tokensIn: number, tokensOut: number) => number }
 ): AISDKLifecycleHooks {
-  const modelStarts = new Map<string, number>();
-  const toolStarts = new Map<string, { startedAt: number; name: string; input?: unknown }>();
+  const modelStarts = new Map<string, { time: number; offset: number }>();
+  const toolStarts = new Map<string, { startedAt: number; offset: number; name: string; input?: unknown }>();
   let stepCursor = 0;
+  let hasModelLifecycle = false;
+  const observedTools = new Set<string>();
 
   return {
     onLanguageModelCallStart(info) {
+      hasModelLifecycle = true;
       const id = info?.callId ?? `lm_${stepCursor}`;
-      modelStarts.set(id, Date.now());
+      modelStarts.set(id, { time: Date.now(), offset: trace.elapsedMs() });
     },
     onLanguageModelCallEnd(info) {
       const id = info.callId ?? `lm_${stepCursor}`;
       const startedAt = modelStarts.get(id);
       modelStarts.delete(id);
-      const durationMs = startedAt ? Math.max(1, Date.now() - startedAt) : 1;
+      const durationMs = startedAt ? Math.max(1, Date.now() - startedAt.time) : 1;
 
       const tokensIn = Math.max(0, Math.round(info.usage?.inputTokens ?? 0));
       const tokensOut = Math.max(0, Math.round(info.usage?.outputTokens ?? 0));
@@ -677,6 +703,7 @@ export function createAISDKLifecycleObserver(
 
       trace.span({
         name: `llm.call (${modelName})`,
+        startOffsetMs: startedAt?.offset,
         kind: "llm",
         status: info.finishReason === "error" ? "error" : "ok",
         durationMs,
@@ -696,8 +723,10 @@ export function createAISDKLifecycleObserver(
       });
     },
     onToolExecutionStart(info) {
+      observedTools.add(info.toolCallId);
       toolStarts.set(info.toolCallId, {
         startedAt: Date.now(),
+        offset: trace.elapsedMs(),
         name: info.toolName,
         input: info.input,
       });
@@ -709,6 +738,7 @@ export function createAISDKLifecycleObserver(
 
       trace.span({
         name: `tool.${info.toolName}`,
+        startOffsetMs: rec?.offset,
         kind: "tool",
         status: info.error ? "error" : "ok",
         durationMs,
@@ -722,8 +752,8 @@ export function createAISDKLifecycleObserver(
     onStepEnd(step) {
       const stepIdx = step.stepNumber ?? stepCursor;
       stepCursor += 1;
-      const tokensIn = Math.max(0, Math.round(step.usage?.inputTokens ?? 0));
-      const tokensOut = Math.max(0, Math.round(step.usage?.outputTokens ?? 0));
+      const tokensIn = hasModelLifecycle ? 0 : Math.max(0, Math.round(step.usage?.inputTokens ?? 0));
+      const tokensOut = hasModelLifecycle ? 0 : Math.max(0, Math.round(step.usage?.outputTokens ?? 0));
       const modelName = options?.model ?? "unknown";
       const stepMs = Math.max(
         1,
@@ -756,6 +786,7 @@ export function createAISDKLifecycleObserver(
 
       if (step.toolCalls && step.toolCalls.length > 0) {
         for (const tc of step.toolCalls) {
+          if (tc.toolCallId && observedTools.has(tc.toolCallId)) continue;
           const toolMs =
             (tc.toolCallId ? step.performance?.toolExecutionMs?.[tc.toolCallId] : undefined) ?? 1;
           trace.span({
@@ -774,6 +805,9 @@ export function createAISDKLifecycleObserver(
       }
     },
     onEnd(info) {
+      modelStarts.clear();
+      toolStarts.clear();
+      observedTools.clear();
       trace.end({
         status: info?.status ?? "ok",
         guardrailHit: info?.guardrailHit ?? null,

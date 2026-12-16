@@ -7,6 +7,40 @@ on:
     branches: [main]
 
 jobs:
+  database-and-browser:
+    runs-on: ubuntu-latest
+    concurrency:
+      group: spanrail-neon-test-database
+      cancel-in-progress: false
+    env:
+      TEST_DATABASE_URL: ${{ secrets.NEON_TEST_DATABASE_URL }}
+      BETTER_AUTH_SECRET: ${{ secrets.TEST_AUTH_SECRET }}
+      SANDBOX_COOKIE_SECRET: ${{ secrets.TEST_SANDBOX_SECRET }}
+      SPANRAIL_TEST_SERVER_MODE: production
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "26.x"
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm --filter @spanrail/sdk build
+      - name: Migrate and exercise isolated Neon test branch
+        run: pnpm --filter web test:integration
+      - run: pnpm --filter web exec playwright install --with-deps chromium
+      - name: Build with isolated environment and providers disabled
+        run: pnpm --filter web exec tsx scripts/test-server.ts --build
+      - name: Browser release gate against isolated Neon
+        run: pnpm --filter web test:e2e
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: browser-failure-evidence
+          path: apps/web/test-results
+
   verify:
     runs-on: ubuntu-latest
     steps:

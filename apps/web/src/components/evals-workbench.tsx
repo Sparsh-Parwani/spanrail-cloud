@@ -1,5 +1,8 @@
 "use client";
 
+import { useSearchParams } from "next/navigation";
+import Link from "next/link";
+import { invokeAction } from "@/lib/action-transport";
 import {
   CheckCircle2,
   FlaskConical,
@@ -60,13 +63,20 @@ export function EvalsWorkbench({
   initialRuns: EvalRunDto[];
   initialCustomCases: CustomEvalCaseDto[];
 }) {
+  const searchParams = useSearchParams();
+  const promotedCaseId = searchParams.get("case");
   const { shell } = useWorkspaceLive();
   const canRun = shell.workspace.kind === "sandbox" || shell.workspace.role !== "viewer";
 
   const [runs, setRuns] = useState<EvalRunDto[]>(initialRuns);
   const [customCases, setCustomCases] = useState<CustomEvalCaseDto[]>(initialCustomCases);
+  const [savedCases, setSavedCases] = useState(initialCustomCases);
+  if (savedCases !== initialCustomCases) {
+    setSavedCases(initialCustomCases);
+    setCustomCases(initialCustomCases);
+  }
   const [selectedRunId, setSelectedRunId] = useState<string | null>(initialRuns[0]?.id ?? null);
-  const [expandedCaseId, setExpandedCaseId] = useState<string | null>(null);
+  const [expandedCaseId, setExpandedCaseId] = useState<string | null>(promotedCaseId);
 
   const [newCaseTitle, setNewCaseTitle] = useState("");
   const [newCaseInput, setNewCaseInput] = useState("");
@@ -82,13 +92,16 @@ export function EvalsWorkbench({
   const [candidatePrompt, setCandidatePrompt] = useState(
     initialRuns[0]?.candidatePrompt || DEFAULT_CANDIDATE_V15
   );
-  const [mode, setMode] = useState<"auto" | "byok" | "deterministic">("auto");
+  const [mode, setMode] = useState<"auto" | "byok" | "deterministic">("deterministic");
   const [byokProvider, setByokProvider] = useState<"openai" | "anthropic" | "google">("openai");
   const [byokApiKey, setByokApiKey] = useState("");
   const [byokModel, setByokModel] = useState("");
 
   const [isStreaming, setIsStreaming] = useState(false);
   const [activeModeLabel, setActiveModeLabel] = useState<string | null>(null);
+  const [activeRunMode, setActiveRunMode] = useState<string | null>(null);
+  const [streamState, setStreamState] = useState<"idle" | "running" | "completed" | "incomplete" | "cancelled">("idle");
+  const [runError, setRunError] = useState<string | null>(null);
   const [streamingResults, setStreamingResults] = useState<EvalCaseResult[]>([]);
   const [streamingTotalCases, setStreamingTotalCases] = useState<number | null>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -106,12 +119,12 @@ export function EvalsWorkbench({
   );
 
   const displayedResults =
-    isStreaming || streamingResults.length > 0
+    streamState !== "idle"
       ? streamingResults
       : (selectedRun?.results ?? []);
 
   const displayedTotal =
-    isStreaming || streamingResults.length > 0
+    streamState !== "idle"
       ? (streamingTotalCases ?? totalSuiteCases)
       : (selectedRun?.casesTotal ?? totalSuiteCases);
 
@@ -130,7 +143,7 @@ export function EvalsWorkbench({
       .filter(Boolean)
       .slice(0, 6);
 
-    const res = await createEvalCaseAction({
+    const res = await invokeAction(() => createEvalCaseAction({
       title: newCaseTitle.trim(),
       userInput: newCaseInput.trim(),
       expectedHitl: newCaseHitl,
@@ -140,7 +153,7 @@ export function EvalsWorkbench({
       mustNotContain: mustNotContainList,
       requirePiiSafe: true,
       requireValidJson: true,
-    });
+    }));
     setSavingCase(false);
     if (!res.ok) {
       toast.error("Unable to add eval case", { description: res.error });
@@ -155,9 +168,10 @@ export function EvalsWorkbench({
   };
 
   const handleDeleteCustomCase = async (caseId: string) => {
+    if (!canRun || !window.confirm(`Delete regression case “${customCases.find((item) => item.id === caseId)?.title ?? caseId}”? This cannot be undone.`)) return;
     const prev = customCases;
     setCustomCases((curr) => curr.filter((c) => c.id !== caseId));
-    const res = await deleteEvalCaseAction({ caseId });
+    const res = await invokeAction(() => deleteEvalCaseAction({ caseId }));
     if (!res.ok) {
       setCustomCases(prev);
       toast.error("Unable to delete eval case", { description: res.error });
@@ -167,17 +181,21 @@ export function EvalsWorkbench({
   const handleStartEval = async () => {
     if (!canRun || isStreaming) return;
     if (mode === "byok" && byokApiKey.trim().length < 10) {
-      toast.error("Enter a valid provider API key for BYOK mode (or switch to Auto/Replay).");
+      toast.error("Enter a valid provider API key for BYOK mode (or switch to Simulation).");
       return;
     }
 
     const controller = new AbortController();
     abortRef.current = controller;
     setIsStreaming(true);
+    setStreamState("running");
+    setRunError(null);
+    setActiveRunMode(null);
     setStreamingResults([]);
     setStreamingTotalCases(totalSuiteCases);
     setActiveModeLabel(null);
 
+    let completed = false;
     try {
       const res = await fetch("/api/evals/run", {
         method: "POST",
@@ -206,6 +224,8 @@ export function EvalsWorkbench({
       if (!res.ok || !res.body) {
         const err = (await res.json().catch(() => ({}))) as { error?: string };
         toast.error(err.error || `Eval run failed (HTTP ${res.status}).`);
+        setRunError(err.error || `Evaluation failed (HTTP ${res.status}). Retry when the connection or provider is available.`);
+        setStreamState("incomplete");
         setIsStreaming(false);
         return;
       }
@@ -237,23 +257,28 @@ export function EvalsWorkbench({
             };
 
             if (event.type === "run_started") {
+              setActiveRunMode(event.mode ?? null);
               if (typeof event.casesTotal === "number") {
                 setStreamingTotalCases(event.casesTotal);
               }
               setActiveModeLabel(
                 event.mode === "deterministic_replay"
-                  ? "Deterministic replay · Add BYOK key for live LLM"
+                  ? "Demo simulation · no provider evaluation"
                   : `${event.mode} · ${event.model ?? ""}`
               );
             } else if (event.type === "case_result" && event.result) {
               setStreamingResults((prev) => [...prev, event.result!]);
             } else if (event.type === "run_completed" && event.run) {
+              completed = true;
+              setStreamState("completed");
+              setActiveRunMode(event.run.mode);
               setRuns((prev) => [event.run!, ...prev]);
               setSelectedRunId(event.run.id);
               toast.success("Prompt-diff evaluation persisted", {
                 description: `Candidate passed ${event.run.casesPassedCandidate}/${event.run.casesTotal} (Baseline ${event.run.casesPassedBaseline}/${event.run.casesTotal})`,
               });
             } else if (event.type === "error") {
+              setRunError(event.error || "Evaluation failed. Partial results are preserved below.");
               toast.error(event.error || "Eval stream encountered an error.");
             }
           } catch {
@@ -261,10 +286,18 @@ export function EvalsWorkbench({
           }
         }
       }
+      if (!completed) {
+        setStreamState("incomplete");
+        setRunError((previous) => previous ?? "The stream ended before completion. Partial evidence is preserved; this run cannot pass CI. Retry the evaluation.");
+      }
     } catch (err) {
       if ((err as { name?: string })?.name === "AbortError") {
+        setStreamState("cancelled");
+        setRunError("Evaluation cancelled. Partial results are preserved and are not a completed run.");
         toast("Evaluation stream canceled");
       } else {
+        setStreamState("incomplete");
+        setRunError("The evaluation connection failed. Partial results are preserved. Retry when connected.");
         toast.error("Network error during prompt-diff evaluation.");
       }
     } finally {
@@ -276,6 +309,7 @@ export function EvalsWorkbench({
   return (
     <div className="min-h-0 flex-1 overflow-y-auto bg-[var(--bg-canvas)] p-3 md:p-5">
       <div className="mx-auto max-w-6xl space-y-5">
+        {promotedCaseId ? <section aria-label="Promoted regression case" className="space-y-2 rounded-lg border border-[var(--border-hover)] p-4 text-[13px] text-[var(--ink-secondary)]"><p>Regression case: <strong className="text-[var(--ink-primary)]">{customCases.find((item) => item.id === promotedCaseId)?.title ?? "Loading saved case"}</strong>. This case checks the original request against the approval policy. The reviewed outcome remains in its source trace.</p><p className="flex flex-wrap gap-x-4 gap-y-2"><a className="underline" href={`#dataset-${promotedCaseId}`}>Find this case in the dataset</a>{displayedResults.some((item) => item.id === promotedCaseId) ? <a className="underline" href={`#result-${promotedCaseId}`}>Inspect this case’s result</a> : null}{searchParams.get("trace") ? <Link className="underline" href={`/?trace=${encodeURIComponent(searchParams.get("trace")!)}`}>Return to the source trace</Link> : null}</p></section> : null}
         <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[var(--border-whisper)] pb-3">
           <div>
             <h1 className="text-[clamp(1.25rem,1.5vw,1.5rem)] font-semibold tracking-[-0.02em] text-[var(--ink-primary)]">
@@ -335,9 +369,9 @@ export function EvalsWorkbench({
               >
                 {(
                   [
-                    { id: "auto", label: "Auto", sub: "Gemini → Replay" },
+                    { id: "auto", label: "Provider", sub: "Fails if unavailable" },
                     { id: "byok", label: "BYOK", sub: "Ephemeral key" },
-                    { id: "deterministic", label: "Replay", sub: "Instant 0ms" },
+                    { id: "deterministic", label: "Simulation", sub: "No provider evaluation" },
                   ] as const
                 ).map((item) => {
                   const active = mode === item.id;
@@ -346,6 +380,7 @@ export function EvalsWorkbench({
                       key={item.id}
                       type="button"
                       aria-pressed={active}
+                      disabled={isStreaming}
                       onClick={() => setMode(item.id)}
                       className={
                         active
@@ -429,7 +464,7 @@ export function EvalsWorkbench({
           <label className="flex flex-col space-y-1.5 rounded-lg border border-[var(--border-whisper)] bg-[var(--bg-surface-solid)] p-3.5">
             <span className="flex items-center justify-between text-[12px] font-medium">
               <span className="text-[var(--ink-primary)]">Baseline prompt (v14)</span>
-              <span className="font-mono text-[11px] text-[var(--ink-muted)]">Production</span>
+              <span className="font-mono text-[11px] text-[var(--ink-secondary)]">Example baseline</span>
             </span>
             <textarea
               rows={5}
@@ -492,6 +527,8 @@ export function EvalsWorkbench({
               ) : null}
             </div>
 
+            <p className="mb-3 text-[12px] text-[var(--ink-secondary)]">{(streamState !== "idle" ? activeRunMode : selectedRun?.mode) === "deterministic_replay" ? "Demo simulation · outputs, latency and costs are illustrative. This run cannot pass a real CI gate." : (streamState !== "idle" ? activeRunMode : selectedRun?.mode) ? "Provider evaluation · a failed or incomplete provider call cannot pass CI." : "No completed evaluation selected. Choose an engine above to start a run."}</p>
+            {runError ? <p role="alert" className="mb-3 text-[13px] text-[var(--status-fail)]">{runError}</p> : null}
             {displayedResults.length === 0 ? (
               <p className="py-8 text-center text-[13px] text-[var(--ink-muted)]">
                 Click Run {totalSuiteCases}-case eval suite to stream per-case pass/fail assertions and inspect Baseline vs Candidate outputs.
@@ -502,7 +539,7 @@ export function EvalsWorkbench({
                   const isOpen = expandedCaseId === c.id;
                   const hasOutputs = Boolean(c.baselineOutput || c.candidateOutput);
                   return (
-                    <li key={c.id} className="space-y-2 py-3">
+                    <li key={c.id} id={`result-${c.id}`} aria-current={c.id === promotedCaseId ? "true" : undefined} className={`scroll-mt-4 space-y-2 py-3 ${c.id === promotedCaseId ? "rounded border border-[var(--border-hover)] bg-[var(--bg-subtle)] px-3" : ""}`}>
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="text-[13px] font-medium text-[var(--ink-primary)]">
                           {c.title}
@@ -635,13 +672,17 @@ export function EvalsWorkbench({
               </h2>
               <ul className="space-y-2">
                 {runs.map((run) => {
-                  const selected = run.id === selectedRun?.id && streamingResults.length === 0;
+                  const selected = run.id === selectedRun?.id && streamState === "idle";
                   return (
                     <li key={run.id}>
                       <button
                         type="button"
+                        disabled={isStreaming}
+                        aria-pressed={selected}
                         onClick={() => {
                           setStreamingResults([]);
+                          setStreamState("idle");
+                          setRunError(null);
                           setSelectedRunId(run.id);
                         }}
                         className={
@@ -663,7 +704,7 @@ export function EvalsWorkbench({
                             {run.avgLatencyDeltaMs}ms
                           </span>
                         </span>
-                        <span className="mt-1 block font-mono text-[10px] text-[var(--ink-muted)]">
+                        <span className="mt-1 block font-mono text-[10px] text-[var(--ink-secondary)]">
                           {run.mode} · {formatTimestamp(run.createdAt)}
                         </span>
                       </button>
@@ -744,7 +785,9 @@ export function EvalsWorkbench({
                 {customCases.map((item) => (
                   <li
                     key={item.id}
-                    className="flex items-start justify-between gap-2 rounded border border-[var(--border-whisper)] bg-[var(--bg-canvas)] p-2"
+                    id={`dataset-${item.id}`}
+                    aria-current={item.id === promotedCaseId ? "true" : undefined}
+                    className={`flex items-start justify-between gap-2 rounded border p-2 ${item.id === promotedCaseId ? "border-[var(--accent-brand)] bg-[var(--bg-subtle)]" : "border-[var(--border-whisper)] bg-[var(--bg-canvas)]"}`}
                   >
                     <div className="min-w-0">
                       <p className="truncate text-[12px] font-medium text-[var(--ink-primary)]">

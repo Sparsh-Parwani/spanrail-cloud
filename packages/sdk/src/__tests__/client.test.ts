@@ -10,6 +10,81 @@ import {
 } from "../index";
 
 describe("@spanrail/sdk v0.2 client & inline guardrails", () => {
+  it("counts a retry once while accepting new telemetry within the queue bound", async () => {
+    let calls = 0;
+    let release: (() => void) | undefined;
+    const client = createSpanrail({ apiKey: "test", baseUrl: "https://example.test", service: "test", batchSize: 1,
+      maxQueueSize: 2, flushIntervalMs: 0, maxRetries: 0, onDeliveryError: () => {},
+      fetch: vi.fn(async () => {
+        calls += 1;
+        if (calls === 1) return new Response("", { status: 503 });
+        if (calls === 2) await new Promise<void>((resolve) => { release = resolve; });
+        return new Response("", { status: 201 });
+      }) as typeof fetch,
+    });
+    client.startTrace({ model: "test", provider: "custom" }).end();
+    await client.flush();
+    const retry = client.flush();
+    client.startTrace({ model: "test", provider: "custom" }).end();
+    expect(client.droppedCount()).toBe(0);
+    release!();
+    expect((await retry).sent).toBe(2);
+    expect(client.pendingCount()).toBe(0);
+  });
+  it("retains failed delivery with the same identity and surfaces automatic failure", async () => {
+    const errors = vi.fn();
+    const identities: string[] = [];
+    let healthy = false;
+    const client = createSpanrail({ apiKey: "test", baseUrl: "https://example.test", service: "test", batchSize: 1,
+      flushIntervalMs: 0, maxRetries: 0, onDeliveryError: errors,
+      fetch: vi.fn(async (_url, init) => {
+        identities.push(new Headers(init?.headers).get("Idempotency-Key")!);
+        return new Response("", { status: healthy ? 201 : 503 });
+      }) as typeof fetch,
+    });
+    client.startTrace({ model: "test", provider: "custom" }).end();
+    await client.flush();
+    expect(errors).toHaveBeenCalledTimes(1);
+    expect(client.deliveryFailureCount()).toBe(1);
+    expect(client.pendingCount()).toBe(1);
+    healthy = true;
+    expect((await client.flush()).sent).toBe(1);
+    expect(new Set(identities).size).toBe(1);
+    expect(client.pendingCount()).toBe(0);
+    expect(client.droppedCount()).toBe(0);
+  });
+
+  it("shares alternating-tool detection in a run and isolates independent runs", async () => {
+    const client = createSpanrail({ apiKey: "test", baseUrl: "https://example.test", service: "test", flushIntervalMs: 0 });
+    const run = client.startTrace({ model: "test", provider: "custom" });
+    const execute = vi.fn(async () => "ok");
+    const a = client.guardTool("A", execute, { trace: run });
+    const b = client.guardTool("B", execute, { trace: run });
+    await a({}); await b({}); await a({});
+    await expect(b({})).rejects.toBeInstanceOf(SpanrailLoopAbortError);
+    const nextRun = client.startTrace({ model: "test", provider: "custom" });
+    await expect(client.guardTool("A", execute, { trace: nextRun })({})).resolves.toBe("ok");
+    const unscoped = client.guardTool("A", execute);
+    for (let i = 0; i < 10; i++) await expect(unscoped({})).resolves.toBe("ok");
+  });
+
+  it("keeps lifecycle spans within the trace and charges model usage once", () => {
+    vi.useFakeTimers();
+    const client = createSpanrail({ apiKey: "test", baseUrl: "https://example.test", service: "test", flushIntervalMs: 0 });
+    const trace = client.startTrace({ model: "test", provider: "custom" });
+    const hooks = createAISDKLifecycleObserver(trace);
+    vi.advanceTimersByTime(10);
+    hooks.onLanguageModelCallStart({ callId: "call" });
+    vi.advanceTimersByTime(47);
+    hooks.onLanguageModelCallEnd({ callId: "call", usage: { inputTokens: 10, outputTokens: 20 } });
+    hooks.onStepEnd({ usage: { inputTokens: 10, outputTokens: 20 }, performance: { stepTimeMs: 47 } });
+    const result = trace.end();
+    expect(result.tokensIn).toBe(10);
+    expect(result.tokensOut).toBe(20);
+    expect(result.spans.find((span) => span.name.startsWith("llm.call"))?.startOffsetMs).toBe(10);
+    expect(result.spans.every((span) => span.startOffsetMs + span.durationMs <= result.latencyMs)).toBe(true);
+    vi.useRealTimers();
+  });
   it("batches traces, emits gen_ai.* attributes, and sends Authorization + Idempotency-Key", async () => {
     const calls: Array<{ url: string; init: RequestInit }> = [];
     const mockFetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -117,6 +192,7 @@ describe("@spanrail/sdk v0.2 client & inline guardrails", () => {
     const guarded = client.guardTool("issue_refund", spy, {
       redactPii: true,
       maxIdenticalToolCalls: 3,
+      trace: client.startTrace({ model: "test", provider: "custom" }),
     });
 
     const res1 = await guarded({ orderId: "ORD-1", email: "maya@acme.test" });

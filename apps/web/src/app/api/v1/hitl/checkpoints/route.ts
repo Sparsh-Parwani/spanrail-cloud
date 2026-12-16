@@ -11,7 +11,7 @@ import {
 } from "@/dal/context";
 import { sanitizeEditedPayload } from "@/dal/hitl";
 import { consumeRateLimitBucket } from "@/dal/sandbox";
-import { NotFoundError, SandboxWriteCapError } from "@/dal/traces";
+import { NotFoundError, QuotaExceededError, reserveOrgTraceQuota, SandboxWriteCapError } from "@/dal/traces";
 import { db } from "@/db";
 import { hitlCheckpoints, sandboxTenants, spans, traces } from "@/db/schema";
 import { assertSameOriginRequest, CsrfError } from "@/lib/csrf";
@@ -168,6 +168,7 @@ export async function POST(request: NextRequest) {
           throw new NotFoundError("Trace not found in active workspace.");
         }
       } else {
+        if (target.kind === "org") await reserveOrgTraceQuota(tx, target.orgId, 1);
         const [newTrace] = await tx
           .insert(traces)
           .values({
@@ -261,6 +262,9 @@ export async function POST(request: NextRequest) {
   } catch (error) {
     if (error instanceof NotFoundError) {
       return NextResponse.json({ error: error.message, code: error.code }, { status: 404 });
+    }
+    if (error instanceof QuotaExceededError) {
+      return NextResponse.json({ error: error.message, code: error.code }, { status: error.status });
     }
     if (error instanceof SandboxWriteCapError) {
       return NextResponse.json({ error: error.message, code: error.code }, { status: 429 });

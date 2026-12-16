@@ -2,6 +2,7 @@ import "server-only";
 import crypto from "node:crypto";
 import dns from "node:dns/promises";
 import net from "node:net";
+import https from "node:https";
 import { eq } from "drizzle-orm";
 import { db } from "@/db";
 import { hitlCheckpoints } from "@/db/schema";
@@ -164,7 +165,7 @@ export function isPrivateOrReservedIp(ip: string): boolean {
 
 export async function validateSafeCallbackUrl(
   rawUrl: string
-): Promise<{ ok: true; url: string } | { ok: false; error: string }> {
+): Promise<{ ok: true; url: string; address: string; family: number } | { ok: false; error: string }> {
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
@@ -200,7 +201,7 @@ export async function validateSafeCallbackUrl(
     if (isPrivateOrReservedIp(unbracketed)) {
       return { ok: false, error: "Private or reserved IP callback targets are forbidden." };
     }
-    return { ok: true, url: parsed.toString() };
+    return { ok: true, url: parsed.toString(), address: unbracketed, family: net.isIP(unbracketed) };
   }
 
   try {
@@ -213,10 +214,30 @@ export async function validateSafeCallbackUrl(
         return { ok: false, error: "callbackUrl resolved to a private or reserved IP address." };
       }
     }
-    return { ok: true, url: parsed.toString() };
+    return { ok: true, url: parsed.toString(), address: records[0]!.address, family: records[0]!.family };
   } catch {
     return { ok: false, error: "Failed to resolve callbackUrl DNS." };
   }
+}
+
+export async function postValidatedWebhook(
+  target: { url: string; address: string; family: number },
+  body: string, headers: Record<string, string>
+): Promise<boolean> {
+  return new Promise((resolve, reject) => {
+    // URL retains the original host for Host/SNI/certificate validation. The
+    // socket's lookup is pinned to the address checked above, with no DNS retry.
+    const request = https.request(target.url, {
+      method: "POST", headers, agent: false, family: target.family,
+      lookup: (_hostname, _options, callback) => callback(null, target.address, target.family),
+      signal: AbortSignal.timeout(6_000),
+    }, (response) => {
+      response.resume();
+      resolve((response.statusCode ?? 0) >= 200 && (response.statusCode ?? 0) < 300);
+    });
+    request.on("error", reject);
+    request.end(body);
+  });
 }
 
 export async function deliverSignedHitlWebhook(params: {
@@ -253,18 +274,12 @@ export async function deliverSignedHitlWebhook(params: {
   let delivered = false;
   for (let attempt = 0; attempt < 2; attempt += 1) {
     try {
-      const res = await fetch(check.url, {
-        method: "POST",
-        headers: {
+      const ok = await postValidatedWebhook(check, body, {
           "Content-Type": "application/json",
           "X-Spanrail-Timestamp": String(timestampSec),
           "X-Spanrail-Signature": `t=${timestampSec},v1=${signature}`,
-        },
-        body,
-        redirect: "error",
-        signal: AbortSignal.timeout(6_000),
       });
-      if (res.ok) {
+      if (ok) {
         delivered = true;
         break;
       }
