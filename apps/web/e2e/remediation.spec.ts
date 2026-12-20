@@ -193,3 +193,33 @@ test("production CSP gives every script the response nonce and hydrates without 
   expect(next.headers()["content-security-policy"]).not.toBe(csp);
   console.log("Production startup lab sample", await page.evaluate(() => ({ navigation: performance.getEntriesByType("navigation").map((entry) => ({ ttfbMs: (entry as PerformanceNavigationTiming).responseStart, domContentLoadedMs: (entry as PerformanceNavigationTiming).domContentLoadedEventEnd })) })));
 });
+
+for (const width of [1440, 390]) {
+  test(`navigation keeps the workspace visible while waiting at ${width}px`, async ({ page }, testInfo) => {
+    await page.setViewportSize({ width, height: 900 });
+    const errors: string[] = [];
+    page.on("pageerror", (error) => errors.push(error.message));
+    await page.goto("/sdk");
+    const navigation = page.getByRole("navigation", { name: width === 390 ? "Mobile navigation" : "Primary sections" });
+    await expect(navigation).toBeVisible();
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release = resolve; });
+    await page.route("**/hitl?*", async (route) => {
+      await held;
+      await route.continue();
+    });
+    const request = page.waitForRequest((req) => new URL(req.url()).pathname === "/hitl");
+    await navigation.getByRole("link", { name: /HITL/ }).click();
+    await request;
+    try {
+      // Allow the router to reveal any prefetched fallback while the response is held.
+      await page.waitForTimeout(750);
+      await expect(navigation).toBeVisible();
+      await expect(page.getByText("Loading your workspace…", { exact: true })).toHaveCount(0);
+      await page.screenshot({ path: testInfo.outputPath("pending-navigation.png") });
+    } finally { release(); }
+    await expect(page).toHaveURL(/\/hitl/);
+    await expect(navigation.getByRole("link", { name: /HITL/ })).toHaveAttribute("aria-current", "page");
+    expect(errors).toEqual([]);
+  });
+}
