@@ -7,7 +7,6 @@ import { workspaceCacheScope } from "@/lib/workspace-cache";
 import { Dialog } from "@base-ui/react/dialog";
 import { Tabs } from "@base-ui/react/tabs";
 import { useQuery } from "@tanstack/react-query";
-import { m } from "framer-motion";
 import {
   Check,
   CheckCircle2,
@@ -21,6 +20,7 @@ import {
 import { useState } from "react";
 import { toast } from "sonner";
 import { promoteTraceToEvalAction } from "@/app/actions";
+import { ToolWaterfall, type StepKind, type StepStatus, type WaterfallStep } from "@/components/tool-waterfall";
 import type { SpanDto, TraceRowDto } from "@/dal/traces";
 import {
   formatConfidence,
@@ -40,34 +40,28 @@ interface InspectorProps {
   canAnnotate: boolean;
 }
 
-function getSpanKindStyle(kind: string): { barClass: string; badgeClass: string } {
-  switch (kind) {
-    case "llm":
-      return {
-        barClass: "bg-[var(--accent-brand)]",
-        badgeClass: "bg-[var(--accent-brand-badge-bg)] text-[var(--accent-brand-text)]",
-      };
-    case "guardrail":
-      return {
-        barClass: "bg-[var(--status-pass)]",
-        badgeClass: "bg-[var(--status-pass-badge-bg)] text-[var(--status-pass)]",
-      };
-    case "hitl":
-      return {
-        barClass: "bg-[var(--accent-spark)]",
-        badgeClass: "bg-[var(--accent-spark-badge-bg)] text-[var(--accent-spark)]",
-      };
-    case "tool":
-      return {
-        barClass: "bg-[var(--status-edited)]",
-        badgeClass: "bg-[var(--status-edited-badge-bg)] text-[var(--status-edited)]",
-      };
-    default:
-      return {
-        barClass: "bg-[var(--ink-secondary)]",
-        badgeClass: "bg-[var(--bg-subtle)] text-[var(--ink-secondary)]",
-      };
+const STEP_KINDS: readonly string[] = ["llm", "tool", "retrieval", "guardrail", "hitl"];
+const STEP_STATUSES: readonly string[] = ["ok", "error", "pending_approval", "blocked", "cached"];
+
+/** Builds the registry waterfall tree from flat, topologically ordered spans. */
+function toWaterfallSteps(spans: SpanDto[]): WaterfallStep[] {
+  const byId = new Map<string, WaterfallStep>();
+  const roots: WaterfallStep[] = [];
+  for (const span of spans) {
+    const step: WaterfallStep = {
+      id: span.id,
+      name: span.name,
+      kind: (STEP_KINDS.includes(span.kind) ? span.kind : "other") as StepKind,
+      status: (STEP_STATUSES.includes(span.status) ? span.status : "ok") as StepStatus,
+      startMs: span.startOffsetMs,
+      durationMs: span.durationMs,
+      children: [],
+    };
+    byId.set(span.id, step);
+    const parent = span.parentSpanId ? byId.get(span.parentSpanId) : undefined;
+    (parent?.children ?? roots).push(step);
   }
+  return roots;
 }
 
 function highlightRedactedTokens(text: string) {
@@ -323,75 +317,15 @@ function InspectorBody({
             <section aria-label="Execution span waterfall">
               <div className="mb-2 flex items-center justify-between text-[11px] text-[var(--ink-muted)]">
                 <span>Execution waterfall ({spanList.length} spans)</span>
-                <span className="tabular-telemetry font-mono">0ms — {formatLatency(totalMs)}</span>
               </div>
 
-              <ul className="space-y-1">
-                {spanList.map((span, idx) => {
-                  const isChild = span.parentSpanId !== null;
-                  const isSelected = activeSpan?.id === span.id;
-                  const kindStyle = getSpanKindStyle(span.kind);
-                  const offsetPct = Math.min(96, (span.startOffsetMs / totalMs) * 100);
-                  const widthRatio = Math.max(0.03, Math.min(1, span.durationMs / totalMs));
-
-                  return (
-                    <li key={span.id}>
-                      <button
-                        type="button"
-                        onClick={() => setSelectedSpanId(span.id)}
-                        aria-pressed={isSelected}
-                        className={
-                          isSelected
-                            ? "w-full rounded-md border border-[var(--border-hover)] bg-[var(--bg-raised)] px-2.5 py-2 text-left"
-                            : "w-full rounded-md border border-transparent bg-[var(--bg-canvas)] px-2.5 py-2 text-left [@media(hover:hover)]:hover:bg-[var(--bg-subtle)]"
-                        }
-                      >
-                        <span className="flex items-center justify-between gap-2">
-                          <span
-                            className={
-                              isChild
-                                ? "flex min-w-0 items-center gap-1.5 pl-3"
-                                : "flex min-w-0 items-center gap-1.5"
-                            }
-                          >
-                            <span
-                              className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] ${kindStyle.badgeClass}`}
-                            >
-                              {span.kind}
-                            </span>
-                            <span className="truncate font-mono text-[12px] text-[var(--ink-primary)]">
-                              {span.name}
-                            </span>
-                          </span>
-                          <span className="tabular-telemetry shrink-0 font-mono text-[11px] text-[var(--ink-secondary)]">
-                            {formatLatency(span.durationMs)}
-                          </span>
-                        </span>
-
-                        <span
-                          className="relative mt-2 block h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-subtle)]"
-                          aria-hidden="true"
-                        >
-                          <m.span
-                            initial={{ scaleX: 0 }}
-                            animate={{ scaleX: widthRatio }}
-                            transition={{
-                              duration: 0.24,
-                              delay: Math.min(idx * 0.018, 0.18),
-                              ease: [0.22, 1, 0.36, 1],
-                            }}
-                            style={{
-                              transform: `translate3d(${offsetPct}%, 0, 0)`,
-                              transformOrigin: "left center",
-                            }}
-                            className={`absolute inset-y-0 left-0 block w-full rounded-full ${kindStyle.barClass}`}
-                          />
-                        </span>
-                      </button>
-                    </li>
-                  );
-                })}
-              </ul>
+              <ToolWaterfall
+                label="Spans"
+                steps={toWaterfallSteps(spanList)}
+                totalMs={totalMs}
+                selectedId={activeSpan?.id ?? null}
+                onSelect={setSelectedSpanId}
+              />
             </section>
 
             {activeSpan ? (
