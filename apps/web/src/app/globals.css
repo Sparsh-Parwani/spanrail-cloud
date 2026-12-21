@@ -30,6 +30,8 @@
   --border-whisper: rgba(240, 245, 247, 0.09);
   --border-hover: rgba(240, 245, 247, 0.18);
   --border-focus: var(--sr-ocean-400);
+  /* Form-control boundary (WCAG 1.4.11, 3:1). Added for @spanrail registry components. */
+  --border-control: #5e7685;
 
   --ink-primary: var(--sr-ink-100);
   --ink-secondary: var(--sr-ink-300);
@@ -84,6 +86,18 @@
   --color-pass: var(--status-pass);
   --color-fail: var(--status-fail);
   --color-edited: var(--status-edited);
+
+  /* Utilities used by @spanrail registry components (bg-pass-badge, border-line, ...). */
+  --color-brand-badge: var(--accent-brand-badge-bg);
+  --color-spark-badge: var(--accent-spark-badge-bg);
+  --color-pass-badge: var(--status-pass-badge-bg);
+  --color-fail-badge: var(--status-fail-badge-bg);
+  --color-edited-badge: var(--status-edited-badge-bg);
+  --color-line: var(--border-whisper);
+  --color-line-hover: var(--border-hover);
+  --color-focus: var(--border-focus);
+  --color-control: var(--border-control);
+  --color-brand-ink: var(--accent-brand-ink);
 }
 
 *,

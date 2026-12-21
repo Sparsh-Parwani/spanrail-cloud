@@ -23,6 +23,7 @@ import {
   updateGuardrailPolicyAction,
   updateOrgMemberRoleAction,
 } from "@/app/actions";
+import { SecretField } from "@/components/secret-field";
 import { useWorkspaceLive } from "@/components/workspace-live-context";
 import { authClient } from "@/lib/auth-client";
 import { formatCents, formatConfidence, formatTimestamp } from "@/lib/format";
@@ -81,7 +82,6 @@ export function SettingsWorkbench({ initialData }: { initialData: SettingsInitia
   const [keyName, setKeyName] = useState("");
   const [creatingKey, setCreatingKey] = useState(false);
   const [revealedKey, setRevealedKey] = useState<{ name: string; rawKey: string } | null>(null);
-  const [copiedKey, setCopiedKey] = useState(false);
 
   const handleSaveThresholds = async () => {
     if (!canEditPolicy || savingThresholds) return;
@@ -175,17 +175,6 @@ export function SettingsWorkbench({ initialData }: { initialData: SettingsInitia
       return;
     }
     toast.success(`Member role updated to ${role}`);
-  };
-
-  const handleCopyRevealedKey = async () => {
-    if (!revealedKey) return;
-    try {
-      await navigator.clipboard.writeText(revealedKey.rawKey);
-      setCopiedKey(true);
-      setTimeout(() => setCopiedKey(false), 1600);
-    } catch {
-      // Clipboard unavailable
-    }
   };
 
   const handleSignOut = async () => {
@@ -484,30 +473,14 @@ export function SettingsWorkbench({ initialData }: { initialData: SettingsInitia
               )}
 
               {revealedKey ? (
-                <div
-                  role="status"
-                  className="space-y-2 rounded-lg border border-[rgba(52,211,153,0.4)] bg-[var(--status-pass-badge-bg)] p-3.5"
-                >
-                  <p className="text-[12px] font-semibold text-[var(--status-pass)]">
-                    Copy your new key ({revealedKey.name}) — it will not be shown again
-                  </p>
-                  <div className="flex flex-wrap items-center justify-between gap-2 rounded bg-[var(--bg-canvas)] px-3 py-2">
-                    <code className="break-all font-mono text-[12px] text-[var(--ink-primary)]">
-                      {revealedKey.rawKey}
-                    </code>
-                    <button
-                      type="button"
-                      onClick={() => void handleCopyRevealedKey()}
-                      className="inline-flex min-h-[32px] items-center gap-1.5 rounded bg-[var(--bg-subtle)] px-2.5 text-[11px] font-medium text-[var(--ink-primary)]"
-                    >
-                      {copiedKey ? (
-                        <Check className="h-3.5 w-3.5 text-[var(--status-pass)]" />
-                      ) : (
-                        <Copy className="h-3.5 w-3.5" />
-                      )}
-                      <span>{copiedKey ? "Copied" : "Copy"}</span>
-                    </button>
-                  </div>
+                <div className="rounded-lg border border-[var(--border-whisper)] bg-[var(--bg-canvas)] p-3">
+                  <SecretField
+                    label={`New API key: ${revealedKey.name}`}
+                    secret={revealedKey.rawKey}
+                    prefix="sr_live_"
+                    last4={revealedKey.rawKey.slice(-4)}
+                    onDismiss={() => setRevealedKey(null)}
+                  />
                 </div>
               ) : null}
 
