@@ -1,5 +1,6 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { eq, like } from "drizzle-orm";
+import dns from "node:dns/promises";
+import { eq, like, sql } from "drizzle-orm";
 import { migrate } from "drizzle-orm/node-postgres/migrator";
 
 vi.mock("server-only", () => ({}));
@@ -16,7 +17,7 @@ import { POST as sendOtlp } from "@/app/api/v1/otlp/v1/traces/route";
 import { POST as sendTraces } from "@/app/api/v1/traces/route";
 import type { OrgWorkspaceContext } from "@/dal/context";
 import { db } from "@/db";
-import { hitlCheckpoints, hitlDeliveries, rateLimitBuckets, traces } from "@/db/schema";
+import { hitlCheckpoints, hitlDeliveries, rateLimitBuckets, sandboxTenants, traces } from "@/db/schema";
 import { promoteTraceToEvalCase } from "@/dal/eval-cases";
 import { decideHitlCheckpoint, listHitlCheckpoints } from "@/dal/hitl";
 import { expireOverdueEverywhere, MAX_ATTEMPTS, sendDueMessages, type WebhookSender } from "@/dal/hitl-messages";
@@ -103,6 +104,29 @@ describe("asking twice", () => {
     expect((await ask(key, "x".repeat(256))).status).toBe(400);
     expect(await saved(ctx)).toHaveLength(2);
     expect(await saved(other)).toHaveLength(1);
+  });
+
+  it("counts as the same request when only the order of the fields differs", async () => {
+    const key = await createApiKey(await createWorkspace());
+    expect((await ask(key, "refund-1", { proposedPayload: { a: 1, b: { c: 2, d: [3, 4] } } })).status).toBe(201);
+    expect((await ask(key, "refund-1", { proposedPayload: { b: { d: [3, 4], c: 2 }, a: 1 } })).status).toBe(200);
+    expect((await ask(key, "refund-1", { proposedPayload: { a: 1, b: { c: 2, d: [4, 3] } } })).status).toBe(422);
+  });
+
+  it("does not depend on a second lookup of the callback address", async () => {
+    const key = await createApiKey(await createWorkspace());
+    const lookup = vi.spyOn(dns, "lookup").mockResolvedValueOnce([{ address: "1.1.1.1", family: 4 }] as never).mockRejectedValue(new Error("down"));
+    try {
+      const callback = { callbackUrl: "https://hooks.example.test/spanrail" };
+      expect((await ask(key, "refund-1", callback)).status).toBe(201);
+      expect((await ask(key, "refund-1", callback)).status).toBe(200);
+      const unknown = await ask(key, "refund-2", callback);
+      expect(unknown.status).toBe(503);
+      expect(unknown.headers.get("retry-after")).toBe("2");
+      expect((await unknown.json()).code).toBe("CALLBACK_LOOKUP_FAILED");
+    } finally {
+      lookup.mockRestore();
+    }
   });
 
   it("joins the trace a run has already sent under the same trace ID", async () => {
@@ -237,6 +261,40 @@ describe("the worker's result", () => {
     expect(detail.spans.map((span) => span.name).sort()).toEqual(["hitl.gate:issue_refund", "tool.issue_refund"]);
     expect(await read(key, checkpointId)).toMatchObject({ workerStatus: "succeeded", workerTraceId: traceId });
   });
+
+  it("keeps the failure of a run that ended before the decision", async () => {
+    const ctx = await createWorkspace();
+    const key = await createApiKey(ctx);
+    const { checkpointId, traceId } = await request(key, { externalTraceId: "tr_failed_run" });
+    await send(key, { externalTraceId: "tr_failed_run", status: "error" });
+    await decide(ctx, checkpointId);
+    expect((await getTraceWithSpans(ctx, traceId))!.trace.status).toBe("error");
+  });
+
+  it("is saved although a decision needs the same two locks in the other order", async () => {
+    const ctx = await createWorkspace();
+    const key = await createApiKey(ctx);
+    const waiting = await request(key, { externalTraceId: "tr_locks" });
+    const approved = await request(key);
+    await decide(ctx, approved.checkpointId);
+    let report: ReturnType<typeof send> | undefined;
+    await db.transaction(async (tx) => {
+      // Takes the workspace's sequence lock, as a decision does.
+      await tx.update(hitlCheckpoints).set({ updatedAt: new Date() }).where(eq(hitlCheckpoints.id, waiting.checkpointId));
+      report = send(key, { externalTraceId: "tr_locks", checkpointId: approved.checkpointId });
+      report.catch(() => undefined);
+      for (let blocked = false; !blocked; ) {
+        const { rows } = await db.execute(sql`SELECT 1 FROM pg_stat_activity WHERE wait_event_type = 'Lock'
+          AND wait_event = 'advisory' AND datname = current_database() AND query ILIKE 'update "hitl_checkpoints"%'`);
+        blocked = rows.length > 0;
+      }
+      // A new request on this trace is still possible meanwhile.
+      await tx.execute(sql`SELECT 1 FROM traces WHERE id = ${waiting.traceId}::uuid FOR KEY SHARE NOWAIT`);
+      await tx.update(traces).set({ status: "pending_approval" }).where(eq(traces.id, waiting.traceId));
+    });
+    expect((await report!).linkedCheckpointIds).toEqual([approved.checkpointId]);
+    expect(await read(key, approved.checkpointId)).toMatchObject({ workerStatus: "succeeded" });
+  });
 });
 
 describe("the message to the requester's server", () => {
@@ -306,6 +364,53 @@ describe("the message to the requester's server", () => {
     const send = vi.fn<WebhookSender>(async () => ({ result: "delivered" }));
     await sendDueMessages({ checkpointId, send });
     expect(send.mock.calls[0]![0].payload).toMatchObject({ event: "hitl.checkpoint.expired", decision: null, state: "EXPIRED" });
+  });
+
+  it("stays delivered when an older, slower try ends later", async () => {
+    const ctx = await createWorkspace();
+    const key = await createApiKey(ctx);
+    const { checkpointId } = await request(key, callback);
+    await decide(ctx, checkpointId);
+    let started = () => {};
+    let finish = () => {};
+    const running = new Promise<void>((resolve) => { started = resolve; });
+    const released = new Promise<void>((resolve) => { finish = resolve; });
+    const slow = sendDueMessages({ checkpointId, send: async () => { started(); await released; return { result: "retry", error: "no_response" }; } });
+    await running;
+    await makeDue(checkpointId);
+    await sendDueMessages({ checkpointId, send: async () => ({ result: "delivered" }) });
+    finish();
+    await slow;
+    expect(await deliveryOf(checkpointId)).toMatchObject({ status: "delivered", attempts: 2, lastError: null });
+    expect(await read(key, checkpointId)).toMatchObject({ webhookStatus: "delivered" });
+  });
+
+  it("does not wait behind the many messages of another workspace", async () => {
+    await db.update(hitlDeliveries).set({ nextAttemptAt: new Date(Date.now() + 86_400_000) });
+    const [busy, quiet] = [await createWorkspace(), await createWorkspace()];
+    const busyKey = await createApiKey(busy);
+    const crowd = [];
+    for (let count = 0; count < 4; count += 1) crowd.push(await request(busyKey, callback));
+    const single = await request(await createApiKey(quiet), callback);
+    for (const { checkpointId } of [...crowd, single]) await db.insert(hitlDeliveries).values({ checkpointId, event: "expired" });
+    for (const { checkpointId } of crowd) await makeDue(checkpointId);
+    const sent: unknown[] = [];
+    expect(await sendDueMessages({ send: async ({ payload }) => { sent.push(payload.checkpointId); return { result: "delivered" }; } })).toBe(3);
+    expect(sent).toContain(single.checkpointId);
+  });
+
+  it("is tried once for a demo workspace", async () => {
+    const ctx = await createWorkspace();
+    const { checkpointId } = await request(await createApiKey(ctx), callback);
+    const [sandbox] = await db.insert(sandboxTenants).values({ tokenHash: ctx.orgId, expiresAt: new Date(Date.now() + 60_000) }).returning();
+    try {
+      await db.update(hitlCheckpoints).set({ orgId: null, sandboxId: sandbox!.id, callbackSecret: null }).where(eq(hitlCheckpoints.id, checkpointId));
+      await db.insert(hitlDeliveries).values({ checkpointId, event: "expired" });
+      await sendDueMessages({ checkpointId, send: async () => ({ result: "retry", error: "no_response" }) });
+      expect(await deliveryOf(checkpointId)).toMatchObject({ status: "failed", attempts: 1 });
+    } finally {
+      await db.delete(sandboxTenants).where(eq(sandboxTenants.id, sandbox!.id));
+    }
   });
 
   it("is not saved for a request without a callback URL", async () => {

@@ -15,6 +15,7 @@ import { consumeRateLimitBucket } from "@/dal/sandbox";
 import { NotFoundError, QuotaExceededError, reserveOrgTraceQuota, SandboxWriteCapError } from "@/dal/traces";
 import { REQUEST_TRACE_MODEL } from "@/dal/worker-reports";
 import { db } from "@/db";
+import { retryOnDeadlock } from "@/lib/deadlock";
 import { hitlCheckpoints, sandboxTenants, spans, traces } from "@/db/schema";
 import { assertSameOriginRequest, CsrfError } from "@/lib/csrf";
 import { RateLimitError, rateLimitResponse } from "@/lib/rate-limit";
@@ -30,6 +31,15 @@ class IdempotencyConflictError extends Error {
   constructor() {
     super("This Idempotency-Key was already used for a different approval request.");
   }
+}
+
+/** The same content gives the same text, whatever order its keys were written in. */
+function toCanonicalJson(value: unknown): string {
+  return JSON.stringify(value, (_key, item: unknown) =>
+    item && typeof item === "object" && !Array.isArray(item)
+      ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))
+      : item
+  );
 }
 
 const createExternalCheckpointSchema = z.object({
@@ -132,9 +142,44 @@ export async function POST(request: NextRequest) {
       );
     }
 
+    // The signing secret stays out of the hash: a short one could be guessed from it.
+    const { callbackSecret, ...hashedFields } = parsed.data;
+    const requestHash = idempotencyKey
+      ? crypto.createHash("sha256").update(toCanonicalJson(hashedFields)).digest("hex")
+      : null;
+    const checkpointTenant =
+      target.kind === "org"
+        ? eq(hitlCheckpoints.orgId, target.orgId)
+        : eq(hitlCheckpoints.sandboxId, target.sandboxId);
+    const findFirstRequest = async (executor: Pick<typeof db, "select">) => {
+      if (!idempotencyKey) return null;
+      const [first] = await executor
+        .select({
+          id: hitlCheckpoints.id,
+          traceId: hitlCheckpoints.traceId,
+          state: hitlCheckpoints.state,
+          requestHash: hitlCheckpoints.requestHash,
+        })
+        .from(hitlCheckpoints)
+        .where(and(checkpointTenant, eq(hitlCheckpoints.idempotencyKey, idempotencyKey)))
+        .limit(1);
+      if (!first) return null;
+      if (first.requestHash !== requestHash) throw new IdempotencyConflictError();
+      return { id: first.id, traceId: first.traceId, state: first.state, deduplicated: true };
+    };
+
+    // A repeated request was checked the first time, so its address is not looked up again.
+    const repeated = await findFirstRequest(db);
+
     let safeCallbackUrl: string | null = null;
-    if (parsed.data.callbackUrl) {
+    if (parsed.data.callbackUrl && !repeated) {
       const check = await validateSafeCallbackUrl(parsed.data.callbackUrl);
+      if (!check.ok && check.temporary) {
+        return NextResponse.json(
+          { error: check.error, code: "CALLBACK_LOOKUP_FAILED" },
+          { status: 503, headers: { "Retry-After": "2" } }
+        );
+      }
       if (!check.ok) {
         return NextResponse.json(
           { error: check.error, code: "UNSAFE_CALLBACK_URL" },
@@ -147,37 +192,16 @@ export async function POST(request: NextRequest) {
     const safePayload = sanitizeEditedPayload(parsed.data.proposedPayload, true, "proposedPayload") ?? {};
     const expiresAt = new Date(Date.now() + parsed.data.ttlSeconds * 1000);
 
-    // The signing secret stays out of the hash: a short one could be guessed from it.
-    const { callbackSecret, ...hashedFields } = parsed.data;
-    const requestHash = idempotencyKey
-      ? crypto.createHash("sha256").update(JSON.stringify(hashedFields)).digest("hex")
-      : null;
-    const checkpointTenant =
-      target.kind === "org"
-        ? eq(hitlCheckpoints.orgId, target.orgId)
-        : eq(hitlCheckpoints.sandboxId, target.sandboxId);
     const traceTenant =
       target.kind === "org" ? eq(traces.orgId, target.orgId) : eq(traces.sandboxId, target.sandboxId);
 
-    const created = await db.transaction(async (tx) => {
+    const created = repeated ?? await retryOnDeadlock(() => db.transaction(async (tx) => {
       // 0. A repeated key returns the first request, before anything is counted or written.
       if (idempotencyKey) {
         const lockName = `hitl_request:${target.tenantKey}:${idempotencyKey}`;
         await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${lockName}, 0))`);
-        const [first] = await tx
-          .select({
-            id: hitlCheckpoints.id,
-            traceId: hitlCheckpoints.traceId,
-            state: hitlCheckpoints.state,
-            requestHash: hitlCheckpoints.requestHash,
-          })
-          .from(hitlCheckpoints)
-          .where(and(checkpointTenant, eq(hitlCheckpoints.idempotencyKey, idempotencyKey)))
-          .limit(1);
-        if (first) {
-          if (first.requestHash !== requestHash) throw new IdempotencyConflictError();
-          return { id: first.id, traceId: first.traceId, state: first.state, deduplicated: true };
-        }
+        const first = await findFirstRequest(tx);
+        if (first) return first;
       }
 
       // 1. Atomic sandbox write-count increment INSIDE transaction
@@ -317,7 +341,7 @@ export async function POST(request: NextRequest) {
         });
 
       return { ...cp!, deduplicated: false };
-    });
+    }));
 
     if (!created.deduplicated) {
       revalidateTag(`hitl:${target.tenantKey}`, { expire: 0 });

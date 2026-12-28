@@ -5,6 +5,7 @@ import { z } from "zod";
 import { assertCapability, AuthorizationError, type WorkspaceContext } from "@/dal/context";
 import { fillRequestTrace, readWorkerReports, recordWorkerReports, type WorkerReport } from "@/dal/worker-reports";
 import { db } from "@/db";
+import { retryOnDeadlock } from "@/lib/deadlock";
 import {
   guardrailPolicies,
   hitlCheckpoints,
@@ -439,7 +440,7 @@ export async function ingestTraceBatch(params: {
 
   const cleanIdemKey = params.idempotencyKey?.trim().slice(0, 128) || null;
 
-  const txResult = await db.transaction(async (tx) => {
+  const txResult = await retryOnDeadlock(() => db.transaction(async (tx) => {
     let idemRecordId: string | null = null;
 
     if (cleanIdemKey) {
@@ -530,7 +531,7 @@ export async function ingestTraceBatch(params: {
           .from(traces).where(and(
             params.target.kind === "org" ? eq(traces.orgId, params.target.orgId) : eq(traces.sandboxId, params.target.sandboxId),
             eq(traces.isFixtureBase, false), eq(traces.externalTraceId, item.externalTraceId)
-          )).limit(1).for("update");
+          )).limit(1).for("no key update");
         insertedTrace = existing;
       }
       if (!insertedTrace) continue;
@@ -543,7 +544,7 @@ export async function ingestTraceBatch(params: {
         })
       );
       if (params.incremental) {
-        await tx.select({ id: traces.id }).from(traces).where(eq(traces.id, insertedTrace.id)).for("update");
+        await tx.select({ id: traces.id }).from(traces).where(eq(traces.id, insertedTrace.id)).for("no key update");
         for (const source of item.spans) {
           if (!source.id) throw new Error("Incremental spans require stable source identity.");
           await tx.insert(spans).values({
@@ -685,7 +686,7 @@ export async function ingestTraceBatch(params: {
       loopsBlocked,
       linkedCheckpointIds,
     };
-  });
+  }));
 
   let polarExternalCustomerId: string | null = null;
   if (params.target.kind === "org" && !txResult.deduplicated && (txResult.newTraceCount ?? 0) > 0) {

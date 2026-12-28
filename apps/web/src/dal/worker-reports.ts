@@ -137,7 +137,8 @@ export async function fillRequestTrace(
       )
     )
     .limit(1)
-    .for("update", { of: traces });
+    // Not a full lock: a new approval request may still point at this trace meanwhile.
+    .for("no key update", { of: traces });
   if (!request?.spanId) return null;
   // Read after the lock, so a decision that finished while we waited is seen.
   const [current] = await tx
@@ -154,7 +155,11 @@ export async function fillRequestTrace(
       promptVersion: item.promptVersion,
       model: item.model,
       provider: item.provider,
-      status: current?.state === "PENDING_APPROVAL" ? "pending_approval" : item.status,
+      // A run that already failed keeps its status; the decision only settles a waiting trace.
+      status:
+        current?.state === "PENDING_APPROVAL" && (item.status === "ok" || item.status === "cached")
+          ? "pending_approval"
+          : item.status,
       latencyMs: item.latencyMs,
       tokensIn: item.tokensIn,
       tokensOut: item.tokensOut,

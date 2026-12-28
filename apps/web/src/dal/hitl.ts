@@ -9,6 +9,7 @@ import {
   SandboxWriteCapError,
 } from "@/dal/traces";
 import { db } from "@/db";
+import { retryOnDeadlock } from "@/lib/deadlock";
 import { hitlCheckpoints, hitlDeliveries, sandboxTenants, spans, traces } from "@/db/schema";
 import { redactPiiInValue } from "@/lib/guardrails";
 
@@ -225,7 +226,7 @@ export async function expireHitlCheckpoints(ctx: Tenant | { kind: "readonly_prev
   // Skip an operator's locked row so expiry never waits on a row while holding
   // that operator's tenant sequence lock. A later poll reconciles skipped rows.
   const tenantFilter = ctx.kind === "org" ? eq(hitlCheckpoints.orgId, ctx.orgId) : eq(hitlCheckpoints.sandboxId, ctx.sandboxId);
-  const result = await db.execute(sql`WITH overdue AS MATERIALIZED (
+  const result = await retryOnDeadlock(() => db.execute(sql`WITH overdue AS MATERIALIZED (
     SELECT id FROM ${hitlCheckpoints} WHERE ${tenantFilter}
       AND state = 'PENDING_APPROVAL' AND expires_at <= clock_timestamp()
     FOR UPDATE SKIP LOCKED
@@ -245,7 +246,7 @@ export async function expireHitlCheckpoints(ctx: Tenant | { kind: "readonly_prev
     INSERT INTO ${hitlDeliveries} (checkpoint_id, event)
     SELECT id, 'expired' FROM expired WHERE callback_url IS NOT NULL
     ON CONFLICT DO NOTHING
-  ) SELECT id FROM expired`);
+  ) SELECT id FROM expired`));
   return result.rows.length;
 }
 
@@ -309,7 +310,7 @@ export async function decideHitlCheckpoint(
     ctx.kind === "org" ? `${ctx.userName} (${ctx.role})` : "Sandbox Operator";
   const decidedByUserId = ctx.kind === "org" ? ctx.userId : null;
 
-  const txOutcome = await db.transaction(async (tx) => {
+  const txOutcome = await retryOnDeadlock(() => db.transaction(async (tx) => {
     // 1. Atomic sandbox write-count enforcement INSIDE transaction
     if (ctx.kind === "sandbox") {
       const sbUpdated = await tx
@@ -542,7 +543,7 @@ export async function decideHitlCheckpoint(
       updatedCheckpoint,
       resumedSpanId,
     };
-  });
+  }));
 
   return {
     checkpoint: mapCheckpointRow(txOutcome.updatedCheckpoint),

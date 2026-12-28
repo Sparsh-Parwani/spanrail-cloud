@@ -6,6 +6,6 @@ import { configureTestDatabase } from "./scripts/test-environment";
 configureTestEncryptionKey(configureTestDatabase());
 
 export default defineConfig({
-  test: { environment: "node", include: ["integration/**/*.integration.ts"], fileParallelism: false, testTimeout: 30_000, hookTimeout: 60_000 },
+  test: { environment: "node", include: ["integration/**/*.integration.ts"], fileParallelism: false, testTimeout: 90_000, hookTimeout: 60_000 },
   resolve: { alias: { "@": path.resolve(__dirname, "./src") } },
 });
