@@ -68,6 +68,9 @@ test("the worker's result reads well on a phone", async ({ page }) => {
   await page.getByRole("button", { name: /^History/ }).click();
   await page.getByRole("button", { name: /e2e_phone/ }).first().click();
   await expect(sheet.getByText("Approved · worker succeeded").first()).toBeVisible();
+  const badge = (await sheet.getByText("Approved · worker succeeded").first().boundingBox())!;
+  const link = (await sheet.getByRole("link", { name: "Inspect trace" }).boundingBox())!;
+  expect(link.y + link.height <= badge.y || badge.x + badge.width <= link.x).toBe(true);
   await fitsWidth(page);
   await page.screenshot({ path: shot("phone") });
 });

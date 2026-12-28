@@ -222,7 +222,7 @@ function HitlDecisionPane({
           : "flex h-full flex-col bg-[var(--bg-surface-solid)]"
       }
     >
-      <div className="flex shrink-0 items-start justify-between gap-3 border-b border-[var(--border-whisper)] px-4 py-3">
+      <div className="flex shrink-0 flex-col-reverse gap-2 border-b border-[var(--border-whisper)] px-4 py-3 sm:flex-row sm:items-start sm:justify-between sm:gap-3">
         <div className="min-w-0 space-y-1">
           <div className="flex flex-wrap items-center gap-2">
             <h2 className="font-mono text-[14px] font-semibold text-[var(--ink-primary)]">
@@ -245,7 +245,7 @@ function HitlDecisionPane({
           </p>
         </div>
 
-        <div className="flex items-center gap-1.5">
+        <div className="flex shrink-0 items-center justify-between gap-1.5 sm:justify-end">
           <Link
             href={`/?trace=${encodeURIComponent(checkpoint.traceId)}`}
             className="inline-flex min-h-[36px] items-center gap-1.5 rounded-md border border-[var(--border-whisper)] bg-[var(--bg-subtle)] px-2.5 text-[12px] text-[var(--accent-brand-text)] [@media(hover:hover)]:hover:border-[var(--border-hover)]"
