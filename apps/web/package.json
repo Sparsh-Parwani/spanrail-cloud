@@ -16,6 +16,7 @@
     "db:generate": "drizzle-kit generate",
     "db:migrate": "tsx src/db/migrate.ts",
     "db:seed": "tsx src/db/seed.ts",
+    "db:backfill": "tsx --conditions=react-server scripts/backfill.ts",
     "db:explain": "tsx src/db/explain.ts",
     "db:extensions": "tsx src/db/ensure-extensions.ts",
     "test:e2e": "playwright test",

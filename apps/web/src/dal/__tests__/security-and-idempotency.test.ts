@@ -542,7 +542,7 @@ describe("Pass 1–3 security, IDOR denial, atomic HITL lock, camelCase Polar & 
     expect(caseEvents).toHaveLength(7);
   });
 
-  it("hides plaintext webhookSigningSecret (returns null) from viewer and approver roles", async () => {
+  it("tells viewer and approver roles nothing about the signing secret", async () => {
     const emptyChain = {
       from: () => ({
         innerJoin: () => ({
@@ -555,10 +555,10 @@ describe("Pass 1–3 security, IDOR denial, atomic HITL lock, camelCase Polar & 
     };
     dbMocks.db.select.mockReturnValueOnce(emptyChain).mockReturnValueOnce(emptyChain);
     const viewerRes = await listOrgMembersAndKeys(viewerCtx);
-    expect(viewerRes.webhookSigningSecret).toBeNull();
+    expect(viewerRes.webhookSecretStatus).toBe("hidden");
 
     dbMocks.db.select.mockReturnValueOnce(emptyChain).mockReturnValueOnce(emptyChain);
     const approverRes = await listOrgMembersAndKeys(approverCtx);
-    expect(approverRes.webhookSigningSecret).toBeNull();
+    expect(approverRes.webhookSecretStatus).toBe("hidden");
   });
 });

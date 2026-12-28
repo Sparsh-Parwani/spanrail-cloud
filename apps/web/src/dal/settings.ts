@@ -1,6 +1,6 @@
 import "server-only";
 import crypto from "node:crypto";
-import { and, desc, eq, or, sql } from "drizzle-orm";
+import { and, desc, eq, isNotNull, isNull, or } from "drizzle-orm";
 import { z } from "zod";
 import { assertCapability, AuthorizationError, type WorkspaceContext } from "@/dal/context";
 import {
@@ -20,6 +20,7 @@ import {
 } from "@/db/schema";
 import type { GuardrailPolicyConfig } from "@/lib/guardrails";
 import { PLAN_LIMITS } from "@/lib/polar";
+import { openValue, sealValue, type SealContext } from "@/lib/sealed-value";
 
 export function generateWebhookSigningSecret(): string {
   return `whsec_${crypto.randomBytes(24).toString("hex")}`;
@@ -34,24 +35,60 @@ export async function ensureTenantWebhookSigningSecret(
   if (ctx.kind === "readonly_preview") {
     return "whsec_preview_readonly_placeholder";
   }
+  const existing = await readSigningSecret(ctx);
+  if (existing) return existing;
+  await saveSigningSecret(ctx, generateWebhookSigningSecret(), { replace: false });
+  const committed = await readSigningSecret(ctx);
+  if (!committed) throw new Error("Webhook secret initialization failed.");
+  return committed;
+}
 
-  const tenantFilter =
-    ctx.kind === "org"
-      ? eq(guardrailPolicies.orgId, ctx.orgId)
-      : eq(guardrailPolicies.sandboxId, ctx.sandboxId);
+type Tenant = { kind: "org"; orgId: string } | { kind: "sandbox"; sandboxId: string };
 
-  const nextSecret = generateWebhookSigningSecret();
-  await db.insert(guardrailPolicies).values({
-    orgId: ctx.kind === "org" ? ctx.orgId : null,
-    sandboxId: ctx.kind === "sandbox" ? ctx.sandboxId : null,
-    webhookSigningSecret: nextSecret,
-  }).onConflictDoNothing();
-  await db.update(guardrailPolicies).set({ webhookSigningSecret: nextSecret, updatedAt: new Date() })
-    .where(and(tenantFilter, sql`${guardrailPolicies.webhookSigningSecret} IS NULL`));
-  const [committed] = await db.select({ secret: guardrailPolicies.webhookSigningSecret })
-    .from(guardrailPolicies).where(tenantFilter).limit(1);
-  if (!committed?.secret) throw new Error("Webhook secret initialization failed.");
-  return committed.secret;
+function getPolicyFilter(tenant: Tenant) {
+  return tenant.kind === "org"
+    ? eq(guardrailPolicies.orgId, tenant.orgId)
+    : eq(guardrailPolicies.sandboxId, tenant.sandboxId);
+}
+
+function getSealContext(tenant: Tenant, rowId: string): SealContext {
+  const tenantKey = tenant.kind === "org" ? `org:${tenant.orgId}` : `sandbox:${tenant.sandboxId}`;
+  return { purpose: "workspace-signing", tenantKey, rowId };
+}
+
+async function readSigningSecret(tenant: Tenant): Promise<string | null> {
+  const [row] = await db
+    .select({ id: guardrailPolicies.id, secret: guardrailPolicies.webhookSigningSecret })
+    .from(guardrailPolicies)
+    .where(getPolicyFilter(tenant))
+    .limit(1);
+  return row?.secret ? openValue(row.secret, getSealContext(tenant, row.id)) : null;
+}
+
+/** The sealed form names its row, so the row must exist (and its ID be known) first. */
+async function saveSigningSecret(tenant: Tenant, secret: string, options: { replace: boolean }) {
+  await db
+    .insert(guardrailPolicies)
+    .values({
+      orgId: tenant.kind === "org" ? tenant.orgId : null,
+      sandboxId: tenant.kind === "sandbox" ? tenant.sandboxId : null,
+    })
+    .onConflictDoNothing();
+  const [row] = await db
+    .select({ id: guardrailPolicies.id })
+    .from(guardrailPolicies)
+    .where(getPolicyFilter(tenant))
+    .limit(1);
+  if (!row) throw new Error("Workspace policy row is missing.");
+  await db
+    .update(guardrailPolicies)
+    .set({ webhookSigningSecret: sealValue(secret, getSealContext(tenant, row.id)), updatedAt: new Date() })
+    .where(
+      and(
+        eq(guardrailPolicies.id, row.id),
+        options.replace ? undefined : isNull(guardrailPolicies.webhookSigningSecret)
+      )
+    );
 }
 
 export async function rotateTenantWebhookSigningSecret(
@@ -65,33 +102,10 @@ export async function rotateTenantWebhookSigningSecret(
     await incrementSandboxWriteCount(ctx.sandboxId, 1);
   }
 
-  const nextSecret = generateWebhookSigningSecret();
-  const tenantFilter =
-    ctx.kind === "org"
-      ? eq(guardrailPolicies.orgId, ctx.orgId)
-      : eq(guardrailPolicies.sandboxId, ctx.sandboxId);
-
-  const updated = await db
-    .update(guardrailPolicies)
-    .set({ webhookSigningSecret: nextSecret, updatedAt: new Date() })
-    .where(tenantFilter)
-    .returning({ id: guardrailPolicies.id });
-
-  if (updated.length === 0) {
-    await db
-      .insert(guardrailPolicies)
-      .values({
-        orgId: ctx.kind === "org" ? ctx.orgId : null,
-        sandboxId: ctx.kind === "sandbox" ? ctx.sandboxId : null,
-        webhookSigningSecret: nextSecret,
-      })
-      .onConflictDoNothing();
-  }
-
-  const [committed] = await db.select({ secret: guardrailPolicies.webhookSigningSecret })
-    .from(guardrailPolicies).where(tenantFilter).limit(1);
-  if (!committed?.secret) throw new Error("Webhook secret rotation failed.");
-  return committed.secret;
+  await saveSigningSecret(ctx, generateWebhookSigningSecret(), { replace: true });
+  const committed = await readSigningSecret(ctx);
+  if (!committed) throw new Error("Webhook secret rotation failed.");
+  return committed;
 }
 
 export const updatePolicyPatchSchema = z.object({
@@ -160,7 +174,6 @@ export async function updateTenantPolicy(
           orgId: ctx.orgId,
           sandboxId: null,
           ...nextValues,
-          webhookSigningSecret: generateWebhookSigningSecret(),
           updatedAt: now,
         })
         .onConflictDoNothing();
@@ -182,7 +195,6 @@ export async function updateTenantPolicy(
           orgId: null,
           sandboxId: ctx.sandboxId,
           ...nextValues,
-          webhookSigningSecret: generateWebhookSigningSecret(),
           updatedAt: now,
         })
         .onConflictDoNothing();
@@ -284,8 +296,18 @@ export async function getBillingSnapshot(ctx: WorkspaceContext) {
   };
 }
 
+async function getWebhookSecretStatus(tenant: Tenant): Promise<"set" | "none"> {
+  const [row] = await db
+    .select({ id: guardrailPolicies.id })
+    .from(guardrailPolicies)
+    .where(and(getPolicyFilter(tenant), isNotNull(guardrailPolicies.webhookSigningSecret)))
+    .limit(1);
+  return row ? "set" : "none";
+}
+
 export async function listOrgMembersAndKeys(ctx: WorkspaceContext): Promise<{
-  webhookSigningSecret: string | null;
+  /** Whether a signing secret exists. The secret itself is shown only when it is created. */
+  webhookSecretStatus: "set" | "none" | "hidden";
   members: Array<{
     memberId: string;
     userId: string;
@@ -308,13 +330,11 @@ export async function listOrgMembersAndKeys(ctx: WorkspaceContext): Promise<{
     ctx.kind === "sandbox" ||
     (ctx.kind === "org" && (ctx.role === "owner" || ctx.role === "admin"));
 
-  const webhookSigningSecret = canViewWebhookSecret
-    ? await ensureTenantWebhookSigningSecret(ctx)
-    : null;
+  const webhookSecretStatus = canViewWebhookSecret ? await getWebhookSecretStatus(ctx) : "hidden";
 
   if (ctx.kind !== "org") {
     return {
-      webhookSigningSecret,
+      webhookSecretStatus,
       members: [],
       apiKeys: [],
     };
@@ -350,7 +370,7 @@ export async function listOrgMembersAndKeys(ctx: WorkspaceContext): Promise<{
   ]);
 
   return {
-    webhookSigningSecret,
+    webhookSecretStatus,
     members: memberRows.map((m) => ({
       memberId: m.memberId,
       userId: m.userId,

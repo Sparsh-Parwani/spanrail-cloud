@@ -20,7 +20,11 @@ export default async function SettingsPage() {
 
   return (
     <AppShell initialShell={shellData}>
-      <SettingsWorkbench key={JSON.stringify(initialData)} initialData={initialData} />
+      <SettingsWorkbench
+        // The secret status is left out: a changed key would drop a new secret before it is copied.
+        key={JSON.stringify([initialData.members, initialData.apiKeys])}
+        initialData={initialData}
+      />
     </AppShell>
   );
 }

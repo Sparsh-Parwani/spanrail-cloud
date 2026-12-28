@@ -5,8 +5,6 @@ import { useQueryClient } from "@tanstack/react-query";
 import { Switch } from "@base-ui/react/switch";
 import {
   AlertTriangle,
-  Check,
-  Copy,
   KeyRound,
   LogOut,
   Plus,
@@ -29,7 +27,7 @@ import { authClient } from "@/lib/auth-client";
 import { formatCents, formatConfidence, formatTimestamp } from "@/lib/format";
 
 export interface SettingsInitialData {
-  webhookSigningSecret: string | null;
+  webhookSecretStatus: "set" | "none" | "hidden";
   members: Array<{
     memberId: string;
     userId: string;
@@ -63,10 +61,8 @@ export function SettingsWorkbench({ initialData }: { initialData: SettingsInitia
   const [minConfDraft, setMinConfDraft] = useState(policy.hitlMinConfidenceBps);
   const [savingThresholds, setSavingThresholds] = useState(false);
 
-  const [webhookSecret, setWebhookSecret] = useState<string | null>(
-    initialData.webhookSigningSecret
-  );
-  const [copiedWebhookSecret, setCopiedWebhookSecret] = useState(false);
+  const [newWebhookSecret, setNewWebhookSecret] = useState<string | null>(null);
+  const webhookSecretStatus = initialData.webhookSecretStatus;
   const [rotatingWebhookSecret, setRotatingWebhookSecret] = useState(false);
 
   const [apiKeys, setApiKeys] = useState(initialData.apiKeys);
@@ -76,7 +72,6 @@ export function SettingsWorkbench({ initialData }: { initialData: SettingsInitia
     setSavedData(initialData);
     setApiKeys(initialData.apiKeys);
     setMembers(initialData.members);
-    setWebhookSecret(initialData.webhookSigningSecret);
   }
   const [keyName, setKeyName] = useState("");
   const [creatingKey, setCreatingKey] = useState(false);
@@ -365,7 +360,7 @@ export function SettingsWorkbench({ initialData }: { initialData: SettingsInitia
                 from <code className="font-mono text-[11px] text-[var(--ink-primary)]">@spanrail/sdk</code>.
               </p>
             </div>
-            {canEditPolicy && webhookSecret ? (
+            {webhookSecretStatus !== "hidden" ? (
               <button
                 type="button"
                 disabled={rotatingWebhookSecret}
@@ -377,44 +372,32 @@ export function SettingsWorkbench({ initialData }: { initialData: SettingsInitia
                     toast.error(res.error);
                     return;
                   }
-                  setWebhookSecret(res.data.webhookSigningSecret);
-                  toast.success("Rotated outbound webhook signing secret");
+                  setNewWebhookSecret(res.data.webhookSigningSecret);
+                  toast.success("New signing secret created: copy it now, it is shown once");
                 }}
-                className="inline-flex min-h-[36px] items-center rounded border border-[var(--border-hover)] bg-[var(--bg-subtle)] px-3 text-[12px] font-medium text-[var(--ink-primary)] disabled:opacity-50"
+                className="inline-flex min-h-11 min-w-40 items-center justify-center rounded border border-[var(--border-hover)] bg-[var(--bg-subtle)] px-3 text-[12px] font-medium text-[var(--ink-primary)] disabled:opacity-50"
               >
-                {rotatingWebhookSecret ? "Rotating…" : "Rotate secret"}
+                {rotatingWebhookSecret ? "Creating…" : "Create new secret"}
               </button>
             ) : null}
           </div>
-          {webhookSecret ? (
-            <div className="flex flex-wrap items-center justify-between gap-2 rounded border border-[var(--border-whisper)] bg-[var(--bg-canvas)] px-3 py-2">
-              <code className="break-all font-mono text-[12px] text-[var(--accent-brand-text)]">
-                {webhookSecret}
-              </code>
-              <button
-                type="button"
-                onClick={async () => {
-                  try {
-                    await navigator.clipboard.writeText(webhookSecret);
-                    setCopiedWebhookSecret(true);
-                    setTimeout(() => setCopiedWebhookSecret(false), 1600);
-                  } catch {
-                    // Ignore
-                  }
-                }}
-                className="inline-flex min-h-[32px] items-center gap-1.5 rounded bg-[var(--bg-subtle)] px-2.5 text-[11px] font-medium text-[var(--ink-primary)]"
-              >
-                {copiedWebhookSecret ? (
-                  <Check className="h-3.5 w-3.5 text-[var(--status-pass)]" />
-                ) : (
-                  <Copy className="h-3.5 w-3.5" />
-                )}
-                <span>{copiedWebhookSecret ? "Copied" : "Copy secret"}</span>
-              </button>
-            </div>
+          {newWebhookSecret ? (
+            <SecretField
+              key={newWebhookSecret}
+              label="New signing secret"
+              secret={newWebhookSecret}
+              prefix="whsec_"
+              last4={newWebhookSecret.slice(-4)}
+              description="This is the only time the secret is shown. The one before it no longer signs messages."
+              onDismiss={() => setNewWebhookSecret(null)}
+            />
           ) : (
-            <p className="rounded border border-[var(--border-whisper)] bg-[var(--bg-canvas)] px-3 py-2.5 text-[12px] text-[var(--ink-muted)]">
-              Owner or admin role required to view or rotate the webhook signing secret.
+            <p className="rounded border border-[var(--border-whisper)] bg-[var(--bg-canvas)] px-3 py-2.5 text-[12px] text-[var(--ink-secondary)]">
+              {webhookSecretStatus === "hidden"
+                ? "Only an owner or admin can create a signing secret."
+                : webhookSecretStatus === "set"
+                  ? "A secret is set. It was shown once. Create a new one if you lost it."
+                  : "No secret yet. Create one before your server checks signatures."}
             </p>
           )}
         </section>

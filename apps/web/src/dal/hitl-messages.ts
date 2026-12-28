@@ -5,6 +5,7 @@ import { expireHitlCheckpoints } from "@/dal/hitl";
 import { ensureTenantWebhookSigningSecret } from "@/dal/settings";
 import { db } from "@/db";
 import { hitlCheckpoints, hitlDeliveries } from "@/db/schema";
+import { getTenantKey, openValue } from "@/lib/sealed-value";
 import { sendSignedWebhook, type WebhookOutcome } from "@/lib/webhook-delivery";
 
 /** Seconds to wait after each failed try: about 25 hours in all, then the message is given up. */
@@ -76,7 +77,13 @@ async function claimDueDeliveries(checkpointId?: string): Promise<Delivery[]> {
 }
 
 async function readSigningSecret(checkpoint: Checkpoint): Promise<string> {
-  if (checkpoint.callbackSecret) return checkpoint.callbackSecret;
+  if (checkpoint.callbackSecret) {
+    return openValue(checkpoint.callbackSecret, {
+      purpose: "request-signing",
+      tenantKey: getTenantKey(checkpoint),
+      rowId: checkpoint.id,
+    });
+  }
   return ensureTenantWebhookSigningSecret(
     checkpoint.orgId
       ? { kind: "org", orgId: checkpoint.orgId }

@@ -1,5 +1,6 @@
 import "server-only";
 import { z } from "zod";
+import { getEncryptionKeys } from "@/lib/sealed-value";
 
 const DEV_ONLY_AUTH_SECRET = "dev_only_local_better_auth_secret_32bytes_min";
 const DEV_ONLY_SANDBOX_SECRET = "dev_only_local_sandbox_cookie_secret_32bytes";
@@ -44,6 +45,8 @@ const serverEnvSchema = z.object({
   GEMINI_MODEL_ID: z.string().default("gemini-3.8-flash"),
   SANDBOX_COOKIE_SECRET: z.string().optional(),
   CRON_SECRET: z.string().optional(),
+  SECRET_ENCRYPTION_KEYS: z.string().optional(),
+  SECRET_ENCRYPTION_STRICT: z.enum(["true", "false", ""]).optional(),
 });
 
 export type ServerEnv = z.infer<typeof serverEnvSchema>;
@@ -74,6 +77,7 @@ export function getServerEnv(): ServerEnv {
         "SANDBOX_COOKIE_SECRET must be set to a cryptographically strong value (>= 32 chars) in production."
       );
     }
+    getEncryptionKeys();
   } else if (
     !warnedDevSecrets &&
     (!isStrongSecret(parsed.data.BETTER_AUTH_SECRET) ||

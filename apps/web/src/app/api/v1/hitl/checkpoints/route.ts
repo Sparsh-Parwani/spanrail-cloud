@@ -18,6 +18,7 @@ import { db } from "@/db";
 import { hitlCheckpoints, sandboxTenants, spans, traces } from "@/db/schema";
 import { assertSameOriginRequest, CsrfError } from "@/lib/csrf";
 import { RateLimitError, rateLimitResponse } from "@/lib/rate-limit";
+import { sealValue } from "@/lib/sealed-value";
 import { validateSafeCallbackUrl } from "@/lib/webhook-delivery";
 
 const MAX_CHECKPOINT_BODY_BYTES = 64 * 1024;
@@ -280,16 +281,21 @@ export async function POST(request: NextRequest) {
         }
       }
 
+      const checkpointId = crypto.randomUUID();
+      const ownSecret = callbackSecret?.trim();
       const [cp] = await tx
         .insert(hitlCheckpoints)
         .values({
+          id: checkpointId,
           orgId: target.kind === "org" ? target.orgId : null,
           sandboxId: target.kind === "sandbox" ? target.sandboxId : null,
           traceId,
           spanId,
           sourceKind: "sdk",
           callbackUrl: safeCallbackUrl,
-          callbackSecret: callbackSecret?.trim() || null,
+          callbackSecret: ownSecret
+            ? sealValue(ownSecret, { purpose: "request-signing", tenantKey: target.tenantKey, rowId: checkpointId })
+            : null,
           webhookStatus: safeCallbackUrl ? "pending" : null,
           expiresAt,
           idempotencyKey,

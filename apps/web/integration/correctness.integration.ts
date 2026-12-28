@@ -15,6 +15,7 @@ import { ensureOrgDefaults } from "@/dal/org";
 import { reserveAiBudget } from "@/dal/ai-budget";
 import { CheckpointExpiredError, decideHitlCheckpoint, expireHitlCheckpoints, getHitlCheckpointsDelta } from "@/dal/hitl";
 import { ensureTenantWebhookSigningSecret } from "@/dal/settings";
+import { openValue } from "@/lib/sealed-value";
 import { getTraceWithSpans, ingestTraceBatch, QuotaExceededError, reserveOrgTraceQuota } from "@/dal/traces";
 import type { OrgWorkspaceContext } from "@/dal/context";
 
@@ -180,7 +181,9 @@ describe("actual PostgreSQL constraints and recovery", () => {
     const secrets = await Promise.all(Array.from({ length: 8 }, () => ensureTenantWebhookSigningSecret(ctx)));
     expect(new Set(secrets).size).toBe(1);
     const [saved] = await db.select().from(guardrailPolicies).where(eq(guardrailPolicies.orgId, ctx.orgId));
-    expect(secrets[0]).toBe(saved!.webhookSigningSecret);
+    const context = { purpose: "workspace-signing", tenantKey: ctx.tenantKey, rowId: saved!.id } as const;
+    expect(saved!.webhookSigningSecret).not.toContain(secrets[0]);
+    expect(openValue(saved!.webhookSigningSecret!, context)).toBe(secrets[0]);
   });
 
   it("does not debit the global pool for exhausted tenant reservations", async () => {
