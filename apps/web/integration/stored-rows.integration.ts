@@ -19,7 +19,7 @@ import {
   listOrgMembersAndKeys,
   rotateTenantWebhookSigningSecret,
 } from "@/dal/settings";
-import { sealStoredValues, settleDecidedRequests } from "@/dal/stored-rows";
+import { getSealingObstacle, sealStoredValues, settleDecidedRequests } from "@/dal/stored-rows";
 import { getTraceWithSpans } from "@/dal/traces";
 import { db } from "@/db";
 import { guardrailPolicies, hitlCheckpoints, spans, traces } from "@/db/schema";
@@ -109,6 +109,29 @@ describe("stored signing values", () => {
     expect(await ensureTenantWebhookSigningSecret(ctx)).toBe("whsec_older_row");
     vi.unstubAllEnvs();
     expect((await sealStoredValues({ apply: true })).requests.sealed).toBe(0);
+  });
+});
+
+describe("the backfill's key check", () => {
+  const none = { sealed: 0, unreadable: 0, confirmed: 0 };
+
+  it("notices another key under the same version", async () => {
+    const ctx = await createWorkspace();
+    await request(await createApiKey(ctx), { ...callback, callbackSecret: OWN });
+    const before = await sealStoredValues({ apply: false });
+    expect(before.requests.confirmed).toBeGreaterThanOrEqual(1);
+    const version = process.env.SECRET_ENCRYPTION_KEYS!.split(":")[0];
+    vi.stubEnv("SECRET_ENCRYPTION_KEYS", `${version}:${Buffer.alloc(32, 7).toString("base64")}`);
+    const wrong = await sealStoredValues({ apply: false });
+    vi.unstubAllEnvs();
+    expect(wrong.requests.unreadable).toBeGreaterThanOrEqual(1);
+    expect(getSealingObstacle(wrong)).toContain("do not open with these keys");
+  });
+
+  it("writes only when a value sealed by the app shows that the key is the same", () => {
+    expect(getSealingObstacle({ workspaces: { ...none, sealed: 3 }, requests: none })).toContain("cannot be compared");
+    expect(getSealingObstacle({ workspaces: { ...none, sealed: 3 }, requests: { ...none, confirmed: 1 } })).toBeNull();
+    expect(getSealingObstacle({ workspaces: none, requests: none })).toBeNull();
   });
 });
 

@@ -11,6 +11,8 @@ export interface SealSummary {
   sealed: number;
   /** Rows that did not open with the configured keys. They are left as they are. */
   unreadable: number;
+  /** Rows that were already sealed with the current key and open with it. */
+  confirmed: number;
 }
 
 interface StoredValue {
@@ -26,18 +28,23 @@ async function sealColumn(
   readBatch: (afterId: string) => Promise<StoredValue[]>,
   replace: (row: StoredValue, next: string) => Promise<unknown>
 ): Promise<SealSummary> {
-  const summary: SealSummary = { sealed: 0, unreadable: 0 };
+  const summary: SealSummary = { sealed: 0, unreadable: 0, confirmed: 0 };
   let afterId = "00000000-0000-0000-0000-000000000000";
   for (;;) {
     const rows = await readBatch(afterId);
     if (rows.length === 0) return summary;
     afterId = rows.at(-1)!.id;
     for (const row of rows) {
-      if (!row.stored || !needsSealing(row.stored)) continue;
+      if (!row.stored) continue;
       const context: SealContext = { purpose, tenantKey: getTenantKey(row), rowId: row.id };
       let next: string;
       try {
-        next = sealValue(openValue(row.stored, context), context);
+        const value = openValue(row.stored, context);
+        if (!needsSealing(row.stored)) {
+          summary.confirmed += 1;
+          continue;
+        }
+        next = sealValue(value, context);
       } catch {
         summary.unreadable += 1;
         continue;
@@ -99,6 +106,21 @@ export async function sealStoredValues({ apply }: { apply: boolean }): Promise<{
         .where(and(eq(hitlCheckpoints.id, row.id), eq(hitlCheckpoints.callbackSecret, row.stored!)))
   );
   return { workspaces, requests };
+}
+
+/**
+ * Says why nothing may be written yet, or null. The key here must be the one the running app has,
+ * and only a row that the app itself sealed can show that.
+ */
+export function getSealingObstacle(summary: { workspaces: SealSummary; requests: SealSummary }): string | null {
+  const total = (field: keyof SealSummary) => summary.workspaces[field] + summary.requests[field];
+  if (total("unreadable") > 0) {
+    return "Some stored values do not open with these keys. Use the same SECRET_ENCRYPTION_KEYS as the app.";
+  }
+  if (total("sealed") > 0 && total("confirmed") === 0) {
+    return "No value was sealed by the app yet, so its key cannot be compared. Open Settings in the running app, choose Create new secret in a demo workspace, then run this again.";
+  }
+  return null;
 }
 
 /** Closes the traces of SDK requests that were decided before decisions did so themselves. */
