@@ -70,7 +70,8 @@ export interface HitlCheckpointDto {
 
 export function sanitizeEditedPayload(
   raw: Record<string, unknown> | null | undefined,
-  redactPii: boolean
+  redactPii: boolean,
+  label = "Edited payload"
 ): Record<string, unknown> | null {
   if (raw === null || raw === undefined) return null;
 
@@ -78,16 +79,16 @@ export function sanitizeEditedPayload(
   try {
     serialized = JSON.stringify(raw);
   } catch {
-    throw new PayloadValidationError("Edited payload is not valid serializable JSON.");
+    throw new PayloadValidationError(`${label} is not valid serializable JSON.`);
   }
 
   if (Buffer.byteLength(serialized, "utf8") > MAX_EDITED_PAYLOAD_BYTES) {
-    throw new PayloadValidationError("Edited payload exceeds 16 KB limit.");
+    throw new PayloadValidationError(`${label} exceeds 16 KB limit.`);
   }
 
   function stripDangerous(value: unknown, depth: number): unknown {
     if (depth > MAX_EDITED_PAYLOAD_DEPTH) {
-      throw new PayloadValidationError("Edited payload exceeds maximum nesting depth (6).");
+      throw new PayloadValidationError(`${label} exceeds maximum nesting depth (6).`);
     }
     if (Array.isArray(value)) {
       return value.map((item) => stripDangerous(item, depth + 1));
@@ -96,7 +97,7 @@ export function sanitizeEditedPayload(
       const clean: Record<string, unknown> = {};
       for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
         if (DANGEROUS_KEYS.has(k)) {
-          throw new PayloadValidationError(`Disallowed key '${k}' in edited payload.`);
+          throw new PayloadValidationError(`${label} contains the disallowed key '${k}'.`);
         }
         clean[k] = stripDangerous(v, depth + 1);
       }

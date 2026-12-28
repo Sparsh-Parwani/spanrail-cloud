@@ -9,7 +9,7 @@ import {
   resolveWorkspaceContext,
   verifyOrgApiKeyHeader,
 } from "@/dal/context";
-import { sanitizeEditedPayload } from "@/dal/hitl";
+import { PayloadValidationError, sanitizeEditedPayload } from "@/dal/hitl";
 import { consumeRateLimitBucket } from "@/dal/sandbox";
 import { NotFoundError, QuotaExceededError, reserveOrgTraceQuota, SandboxWriteCapError } from "@/dal/traces";
 import { db } from "@/db";
@@ -118,7 +118,7 @@ export async function POST(request: NextRequest) {
       safeCallbackUrl = check.url;
     }
 
-    const safePayload = sanitizeEditedPayload(parsed.data.proposedPayload, true) ?? {};
+    const safePayload = sanitizeEditedPayload(parsed.data.proposedPayload, true, "proposedPayload") ?? {};
     const expiresAt = new Date(Date.now() + parsed.data.ttlSeconds * 1000);
 
     const created = await db.transaction(async (tx) => {
@@ -269,7 +269,11 @@ export async function POST(request: NextRequest) {
     if (error instanceof SandboxWriteCapError) {
       return NextResponse.json({ error: error.message, code: error.code }, { status: 429 });
     }
-    if (error instanceof CsrfError || error instanceof AuthorizationError) {
+    if (
+      error instanceof CsrfError ||
+      error instanceof AuthorizationError ||
+      error instanceof PayloadValidationError
+    ) {
       return NextResponse.json(
         { error: error.message, code: error.code },
         { status: error.status }
