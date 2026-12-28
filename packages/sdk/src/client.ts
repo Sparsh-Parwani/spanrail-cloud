@@ -198,7 +198,7 @@ export function createSpanrail(config: SpanrailConfig): SpanrailClient {
   /** Lets the process exit wait for this client only while it holds something. */
   function updateExitWatch(): void {
     if (config.flushOnExit === false) return;
-    if (hasPending()) watchPendingClient(exitClient);
+    if (hasPending()) watchPendingClient(exitClient, { signals: config.flushOnSignals === true });
     else unwatchPendingClient(exitClient);
   }
 

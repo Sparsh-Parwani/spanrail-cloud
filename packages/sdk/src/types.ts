@@ -24,10 +24,16 @@ export interface SpanrailConfig {
   fetch?: typeof globalThis.fetch;
   onDeliveryError?: (result: FlushResult) => void;
   /**
-   * Send what is left when the Node.js process ends by itself, by SIGTERM or by SIGINT. On by
-   * default. It cannot help when the process is killed at once.
+   * Send what is left when the Node.js process has nothing more to do. On by default. It cannot
+   * help when the process is killed at once.
    */
   flushOnExit?: boolean;
+  /**
+   * Also send it on SIGTERM and SIGINT, then end the process. Off by default, because it adds a
+   * signal handler. Leave it off if your application or a library handles these signals: call
+   * `shutdown()` there instead.
+   */
+  flushOnSignals?: boolean;
   /** The longest the process waits for that. Default 5000. */
   exitFlushTimeoutMs?: number;
   /**

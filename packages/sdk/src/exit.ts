@@ -35,61 +35,88 @@ function getNodeProcess(): NodeProcess | null {
   return candidate?.versions?.node && typeof candidate.on === "function" ? candidate : null;
 }
 
-const pendingClients = new Set<PendingClient>();
-const triedBeforeExit = new WeakSet<PendingClient>();
-let listening = false;
+interface ExitState {
+  /** Every client that still holds traces, and whether it asked for signals too. */
+  clients: Map<PendingClient, boolean>;
+  tried: WeakSet<PendingClient>;
+  listening: boolean;
+  signalListeners: Map<string, Listener>;
+}
 
-function finishAll(): void {
-  for (const client of [...pendingClients]) {
-    pendingClients.delete(client);
+/** One state for the whole process, also when the package is loaded twice (ESM and CJS). */
+function getState(): ExitState {
+  const holder = globalThis as unknown as Record<symbol, ExitState | undefined>;
+  return (holder[Symbol.for("spanrail.sdk.exit.v1")] ??= {
+    clients: new Map(),
+    tried: new WeakSet(),
+    listening: false,
+    signalListeners: new Map(),
+  });
+}
+
+function finishAll(state: ExitState): void {
+  for (const client of [...state.clients.keys()]) {
+    state.clients.delete(client);
     client.onExit();
   }
 }
 
-function listen(): void {
-  const node = getNodeProcess();
-  if (listening || !node) return;
-  listening = true;
-
+function listen(node: NodeProcess, state: ExitState): void {
+  if (state.listening) return;
+  state.listening = true;
   // Node calls this again after each round of work, so every client gets one try.
   node.on("beforeExit", () => {
-    for (const client of pendingClients) {
-      if (triedBeforeExit.has(client)) continue;
-      triedBeforeExit.add(client);
+    for (const client of state.clients.keys()) {
+      if (state.tried.has(client)) continue;
+      state.tried.add(client);
       void client.flushForExit();
     }
   });
-  node.on("exit", finishAll);
+  node.on("exit", () => finishAll(state));
+}
 
+/** Listens for signals only while a client that asked for it holds traces. */
+function updateSignals(node: NodeProcess, state: ExitState): void {
+  const wanted = [...state.clients.values()].includes(true);
   for (const signal of ["SIGTERM", "SIGINT"]) {
-    let ending = false;
-    const onSignal = () => {
-      const end = () => {
-        finishAll();
+    const current = state.signalListeners.get(signal);
+    if (wanted && !current) {
+      const onSignal = () => {
+        // With another handler in place, the application decides when the process ends.
+        const alone = node.listenerCount(signal) === 1;
+        // From here on a second signal ends the process at once.
         node.removeListener(signal, onSignal);
-        node.kill(node.pid, signal);
+        const sent = Promise.all([...state.clients.keys()].map((client) => client.flushForExit()));
+        if (!alone) return;
+        void sent.then(() => {
+          finishAll(state);
+          node.kill(node.pid, signal);
+        });
       };
-      // The application has its own handler, so it decides when the process ends.
-      const alone = node.listenerCount(signal) === 1;
-      if (ending && alone) return end();
-      ending = true;
-      const sent = Promise.all([...pendingClients].map((client) => client.flushForExit()));
-      if (alone) void sent.then(end);
-    };
-    node.on(signal, onSignal);
+      state.signalListeners.set(signal, onSignal);
+      node.on(signal, onSignal);
+    } else if (!wanted && current) {
+      state.signalListeners.delete(signal);
+      node.removeListener(signal, current);
+    }
   }
 }
 
-export function watchPendingClient(client: PendingClient): void {
+export function watchPendingClient(client: PendingClient, options: { signals: boolean }): void {
+  const node = getNodeProcess();
+  const state = getState();
   // A client that is still pending after its try does not get another one, or the process never ends.
-  if (pendingClients.has(client)) return;
-  triedBeforeExit.delete(client);
-  pendingClients.add(client);
-  listen();
+  if (!node || state.clients.has(client)) return;
+  state.tried.delete(client);
+  state.clients.set(client, options.signals);
+  listen(node, state);
+  updateSignals(node, state);
 }
 
 export function unwatchPendingClient(client: PendingClient): void {
-  pendingClients.delete(client);
+  const node = getNodeProcess();
+  const state = getState();
+  if (node && state.clients.delete(client)) updateSignals(node, state);
 }
 
 export interface TraceBatch {

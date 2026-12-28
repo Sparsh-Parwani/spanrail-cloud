@@ -17,7 +17,7 @@ let received: { key: string; names: string[] }[] = [];
 
 beforeAll(async () => {
   folder = await mkdtemp(join(tmpdir(), "spanrail-exit-"));
-  await build({ entry: ["src/index.ts"], outDir: folder, format: ["esm"], outExtension: () => ({ js: ".mjs" }), config: false, silent: true });
+  await build({ entry: ["src/index.ts"], outDir: folder, format: ["esm", "cjs"], outExtension: ({ format }) => ({ js: format === "cjs" ? ".cjs" : ".mjs" }), config: false, silent: true });
   server = createServer((request, response) => {
     let body = "";
     request.on("data", (chunk) => { body += chunk; });
@@ -63,14 +63,30 @@ describe("traces when the process ends", { timeout: 20_000 }, () => {
   });
 
   it("sends what is left on SIGTERM, then ends", async () => {
-    const output = await run(`send("one"); setTimeout(() => console.log("still running"), 8000); process.emit("SIGTERM");`);
+    const output = await run(`send("one"); setTimeout(() => console.log("still running"), 8000); process.emit("SIGTERM");`, { flushOnSignals: true });
     expect(received.flatMap((batch) => batch.names)).toEqual(["one"]);
     expect(output).not.toContain("still running");
   });
 
+  it("ends too when the package is loaded twice", async () => {
+    const output = await run(`import { createRequire } from "node:module";
+const second = createRequire(import.meta.url)("./index.cjs").createSpanrail({ apiKey: "key-one", baseUrl: ${JSON.stringify(baseUrl)}, service: "test", maxRetries: 0, flushOnSignals: true });
+send("one"); second.startTrace({ model: "m", provider: "custom", externalTraceId: "two" }).end();
+setTimeout(() => console.log("still running"), 8000); process.emit("SIGTERM");`, { flushOnSignals: true });
+    expect(received.flatMap((batch) => batch.names).sort()).toEqual(["one", "two"]);
+    expect(output).not.toContain("still running");
+  });
+
+  it("adds no signal handler unless asked, and removes its own when nothing is left", async () => {
+    const count = `console.log("handlers", process.listenerCount("SIGTERM"));`;
+    expect(await run(`send("one"); ${count}`)).toContain("handlers 0");
+    const output = await run(`send("one"); ${count} await client.flush(); ${count}`, { flushOnSignals: true });
+    expect(output.match(/handlers \d/g)).toEqual(["handlers 1", "handlers 0"]);
+  });
+
   it("leaves the end to an application that handles SIGTERM itself", async () => {
     const output = await run(`process.on("SIGTERM", () => setTimeout(() => { console.log("own end"); process.exit(0); }, 500));
-send("one"); process.emit("SIGTERM");`);
+send("one"); process.emit("SIGTERM");`, { flushOnSignals: true });
     expect(received.flatMap((batch) => batch.names)).toEqual(["one"]);
     expect(output).toContain("own end");
   });
