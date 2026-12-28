@@ -15,9 +15,10 @@ import { POST as createApproval } from "@/app/api/v1/hitl/checkpoints/route";
 import { POST as sendTraces } from "@/app/api/v1/traces/route";
 import type { OrgWorkspaceContext } from "@/dal/context";
 import { db } from "@/db";
-import { hitlCheckpoints, traces } from "@/db/schema";
+import { hitlCheckpoints, hitlDeliveries, traces } from "@/db/schema";
 import { promoteTraceToEvalCase } from "@/dal/eval-cases";
 import { decideHitlCheckpoint, listHitlCheckpoints } from "@/dal/hitl";
+import { expireOverdueEverywhere, MAX_ATTEMPTS, sendDueMessages, type WebhookSender } from "@/dal/hitl-messages";
 import { getTraceWithSpans, ingestTraceBatch, queryTracesPage } from "@/dal/traces";
 import { apiRequest, approvalBody, cleanUp, createApiKey, createWorkspace } from "./helpers";
 
@@ -147,6 +148,84 @@ describe("the worker's result", () => {
     expect(detail.trace).toMatchObject({ status: "ok", serviceName: "worker", model: "test", tokensIn: 12 });
     expect(detail.spans.map((span) => span.name).sort()).toEqual(["hitl.gate:issue_refund", "tool.issue_refund"]);
     expect(await read(key, checkpointId)).toMatchObject({ workerStatus: "succeeded", workerTraceId: traceId });
+  });
+});
+
+describe("the message to the requester's server", () => {
+  const callback = { callbackUrl: "https://1.1.1.1/hook", callbackSecret: "integration-signing-key" };
+  const deliveryOf = async (checkpointId: string) =>
+    (await db.select().from(hitlDeliveries).where(eq(hitlDeliveries.checkpointId, checkpointId)))[0]!;
+  const makeDue = (checkpointId: string) =>
+    db.update(hitlDeliveries).set({ nextAttemptAt: new Date(0) }).where(eq(hitlDeliveries.checkpointId, checkpointId));
+  const makeOverdue = (checkpointId: string) =>
+    db.update(hitlCheckpoints).set({ expiresAt: new Date(Date.now() - 1000) }).where(eq(hitlCheckpoints.id, checkpointId));
+
+  it("is saved with the decision, kept after a failure and sent again later", async () => {
+    const ctx = await createWorkspace();
+    const key = await createApiKey(ctx);
+    const { checkpointId } = await request(key, callback);
+    await decide(ctx, checkpointId, "edit_approve");
+    expect(await deliveryOf(checkpointId)).toMatchObject({ event: "decided", status: "pending", attempts: 0 });
+
+    const down = vi.fn<WebhookSender>(async () => ({ result: "retry", error: "no_response" }));
+    expect(await sendDueMessages({ checkpointId, send: down })).toBe(1);
+    const waiting = await deliveryOf(checkpointId);
+    expect(waiting).toMatchObject({ status: "pending", attempts: 1, lastError: "no_response" });
+    expect(waiting.nextAttemptAt.getTime()).toBeGreaterThan(Date.now() + 30_000);
+    expect(await read(key, checkpointId)).toMatchObject({ webhookStatus: "retrying" });
+    expect(await sendDueMessages({ checkpointId, send: down })).toBe(0);
+
+    await makeDue(checkpointId);
+    const up = vi.fn<WebhookSender>(async () => ({ result: "delivered" }));
+    // Two servers at once still send it once.
+    await Promise.all([sendDueMessages({ checkpointId, send: up }), sendDueMessages({ checkpointId, send: up })]);
+    expect(up).toHaveBeenCalledTimes(1);
+    expect(up.mock.calls[0]![0]).toMatchObject({
+      ...{ callbackUrl: callback.callbackUrl, signingSecret: callback.callbackSecret },
+      payload: { event: "hitl.checkpoint.decided", deliveryId: waiting.id, checkpointId, decision: "edit_approve", state: "EDITED_APPROVED", editedPayload: { amount_cents: 45_000 } },
+      headers: { "X-Spanrail-Delivery": waiting.id },
+    });
+    expect(await deliveryOf(checkpointId)).toMatchObject({ status: "delivered", attempts: 2, lastError: null });
+    expect(await read(key, checkpointId)).toMatchObject({ webhookStatus: "delivered" });
+  });
+
+  it("is given up after the last try, and at once for an address that is not allowed", async () => {
+    const ctx = await createWorkspace();
+    const key = await createApiKey(ctx);
+    const first = await request(key, callback);
+    await decide(ctx, first.checkpointId);
+    await db.update(hitlDeliveries).set({ attempts: MAX_ATTEMPTS - 1 }).where(eq(hitlDeliveries.checkpointId, first.checkpointId));
+    await sendDueMessages({ checkpointId: first.checkpointId, send: async () => ({ result: "retry", error: "bad_status" }) });
+    expect(await deliveryOf(first.checkpointId)).toMatchObject({ status: "failed", attempts: MAX_ATTEMPTS });
+    expect(await read(key, first.checkpointId)).toMatchObject({ webhookStatus: "failed" });
+
+    const second = await request(key, callback);
+    await decide(ctx, second.checkpointId);
+    await sendDueMessages({ checkpointId: second.checkpointId, send: async () => ({ result: "blocked", error: "unsafe_url" }) });
+    expect(await deliveryOf(second.checkpointId)).toMatchObject({ status: "blocked", attempts: 1 });
+  });
+
+  it("tells the requester about an expiry without anyone opening the queue", async () => {
+    const ctx = await createWorkspace();
+    const key = await createApiKey(ctx);
+    const { checkpointId, traceId } = await request(key, callback);
+    await makeOverdue(checkpointId);
+    expect(await expireOverdueEverywhere()).toBeGreaterThanOrEqual(1);
+
+    const [row] = await db.select().from(hitlCheckpoints).where(eq(hitlCheckpoints.id, checkpointId));
+    expect(row!.state).toBe("EXPIRED");
+    expect((await getTraceWithSpans(ctx, traceId))!).toMatchObject({ trace: { status: "blocked" }, spans: [{ status: "blocked" }] });
+    const send = vi.fn<WebhookSender>(async () => ({ result: "delivered" }));
+    await sendDueMessages({ checkpointId, send });
+    expect(send.mock.calls[0]![0].payload).toMatchObject({ event: "hitl.checkpoint.expired", decision: null, state: "EXPIRED" });
+  });
+
+  it("is not saved for a request without a callback URL", async () => {
+    const ctx = await createWorkspace();
+    const { checkpointId } = await request(await createApiKey(ctx));
+    await makeOverdue(checkpointId);
+    await expireOverdueEverywhere();
+    expect(await deliveryOf(checkpointId)).toBeUndefined();
   });
 });
 

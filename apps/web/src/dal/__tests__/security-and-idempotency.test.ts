@@ -60,7 +60,7 @@ const dbMocks = vi.hoisted(() => {
     db: {
       transaction: vi.fn(async (cb: (tx: typeof mockTx) => Promise<unknown>) => cb(mockTx)),
       select: vi.fn(),
-      execute: vi.fn(async () => []),
+      execute: vi.fn(async () => ({ rows: [] })),
       update: vi.fn(() => ({ set: () => ({ where: async () => [] }) })),
       insert: vi.fn(),
     },

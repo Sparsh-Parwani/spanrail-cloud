@@ -2,6 +2,7 @@ import type { NextRequest } from "next/server";
 import { NextResponse } from "next/server";
 import { assertCapability, AuthorizationError, resolveWorkspaceContext } from "@/dal/context";
 import { getHitlCheckpointsDelta, listHitlCheckpoints } from "@/dal/hitl";
+import { runHitlMaintenance } from "@/dal/hitl-messages";
 import { consumeRateLimitBucket } from "@/dal/sandbox";
 
 export const maxDuration = 60;
@@ -123,6 +124,8 @@ export async function GET(request: NextRequest) {
           await new Promise((resolve) => setTimeout(resolve, idlePollMs));
           if (closed || abortSignal.aborted) break;
 
+          // Not awaited: a slow receiver must not hold back the queue.
+          void runHitlMaintenance();
           const deltas = await getHitlCheckpointsDelta(activeCtx, maxSeq);
           if (deltas.length > 0) {
             idlePollMs = deltas.length === 50 ? 0 : 1000;

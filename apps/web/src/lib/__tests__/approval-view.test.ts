@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { getApprovalStatus, getSpendImpact } from "@/lib/approval-view";
+import { getApprovalStatus, getMessageStatus, getSpendImpact } from "@/lib/approval-view";
 
 const refund = { estimatedImpactCents: 142_000, proposedPayload: { amount_cents: 142_000 }, editedPayload: null };
 
@@ -19,6 +19,17 @@ describe("spend impact after an edit", () => {
   });
   it("leaves an edit to another field alone", () => {
     expect(getSpendImpact(refund, { amount_cents: 142_000, note: "ok" })).toEqual({ cents: 142_000, note: null });
+  });
+});
+
+describe("the message to the requester's server", () => {
+  it("has words for every saved status and none before the decision", () => {
+    for (const webhookStatus of ["pending", "retrying", "delivered", "failed", "blocked_ssrf", "missing_secret"]) {
+      expect(getMessageStatus({ state: "EXPIRED", webhookStatus })).toMatch(/^Message to your server: /);
+      expect(getMessageStatus({ state: "EXPIRED", webhookStatus })).not.toContain("_");
+      expect(getMessageStatus({ state: "PENDING_APPROVAL", webhookStatus })).toBeNull();
+    }
+    expect(getMessageStatus({ state: "APPROVED", webhookStatus: null })).toBeNull();
   });
 });
 

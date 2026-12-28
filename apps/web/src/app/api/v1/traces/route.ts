@@ -6,6 +6,7 @@ import {
   resolveWorkspaceContext,
   verifyOrgApiKeyHeader,
 } from "@/dal/context";
+import { scheduleHitlMaintenance } from "@/dal/hitl-messages";
 import { consumeRateLimitBucket } from "@/dal/sandbox";
 import {
   ingestTraceBatch,
@@ -142,6 +143,7 @@ export async function POST(request: NextRequest) {
       idempotencyKey,
     });
 
+    scheduleHitlMaintenance();
     if (!result.deduplicated) {
       revalidateTag(`traces:${tenantTagKey}`, { expire: 0 });
       if (result.linkedCheckpointIds.length > 0) revalidateTag(`hitl:${tenantTagKey}`, { expire: 0 });

@@ -36,6 +36,27 @@ export function getApprovalStatus(
   }
 }
 
+/** One line about the message to the requester's server, or null when there is none to send. */
+export function getMessageStatus(checkpoint: Pick<HitlCheckpointDto, "state" | "webhookStatus">): string | null {
+  if (checkpoint.state === "PENDING_APPROVAL") return null;
+  switch (checkpoint.webhookStatus) {
+    case "pending":
+      return "Message to your server: sending";
+    case "retrying":
+      return "Message to your server: not received yet, trying again";
+    case "delivered":
+      return "Message to your server: received";
+    case "failed":
+      return "Message to your server: not received, no more tries";
+    case "blocked_ssrf":
+      return "Message to your server: not sent, the address is not allowed";
+    case "missing_secret":
+      return "Message to your server: not sent, no signing secret";
+    default:
+      return null;
+  }
+}
+
 export interface SpendImpact {
   cents: number | null;
   /** One short line under the amount, or null when nothing changed. */

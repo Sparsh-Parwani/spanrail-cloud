@@ -25,9 +25,9 @@ import {
   PayloadValidationError,
   type HitlCheckpointDto,
 } from "@/dal/hitl";
+import { runHitlMaintenance, sendDueMessages } from "@/dal/hitl-messages";
 import { consumeRateLimitBucket } from "@/dal/sandbox";
 import {
-  ensureTenantWebhookSigningSecret,
   rotateTenantWebhookSigningSecret,
   updatePolicyPatchSchema,
   updateTenantPolicy,
@@ -48,7 +48,6 @@ import {
   createVerifiedOrgCheckoutSession,
   processPolarWebhookIdempotently,
 } from "@/lib/polar";
-import { deliverSignedHitlWebhook } from "@/lib/webhook-delivery";
 
 export type ActionResult<T> =
   | { ok: true; data: T }
@@ -145,36 +144,14 @@ export async function decideHitlCheckpointAction(
     const ctx = await requireWorkspaceContext();
     const data = await decideHitlCheckpoint(ctx, parsed.data);
 
-    if (data.callbackUrl) {
-      const targetUrl = data.callbackUrl;
-      const cpId = data.checkpoint.id;
-      const signingSecret =
-        data.callbackSecret || (await ensureTenantWebhookSigningSecret(ctx));
-      const webhookPayload = {
-        event: "hitl.checkpoint.decided",
-        checkpointId: cpId,
-        traceId: data.checkpoint.traceId,
-        decision: parsed.data.decision,
-        state: data.checkpoint.state,
-        editedPayload: data.checkpoint.editedPayload,
-        decisionNote: data.checkpoint.decisionNote,
-        decidedByLabel: data.checkpoint.decidedByLabel,
-        decidedAt: data.checkpoint.decidedAt,
-      };
-      after(async () => {
-        await deliverSignedHitlWebhook({
-          checkpointId: cpId,
-          callbackUrl: targetUrl,
-          signingSecret,
-          payload: webhookPayload,
-        });
-      });
-    }
+    after(async () => {
+      await sendDueMessages({ checkpointId: data.checkpoint.id });
+      await runHitlMaintenance();
+    });
 
     updateTag(`hitl:${ctx.tenantKey}`);
     updateTag(`traces:${ctx.tenantKey}`);
 
-    // Strictly return allowlisted fields — NEVER serialize callbackUrl or callbackSecret to browser
     return {
       ok: true,
       data: {

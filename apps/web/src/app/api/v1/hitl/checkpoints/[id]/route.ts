@@ -1,7 +1,9 @@
-import { and, eq, sql } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { type NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
 import { resolveWorkspaceContext, verifyOrgApiKeyHeader } from "@/dal/context";
+import { expireHitlCheckpoints } from "@/dal/hitl";
+import { scheduleHitlMaintenance } from "@/dal/hitl-messages";
 import { db } from "@/db";
 import { hitlCheckpoints } from "@/db/schema";
 
@@ -15,29 +17,28 @@ export async function GET(
   }
 
   const authHeader = request.headers.get("authorization");
-  let tenantFilter;
+  let tenant: { kind: "org"; orgId: string } | { kind: "sandbox"; sandboxId: string };
   if (authHeader && /^Bearer\s+/i.test(authHeader)) {
     const verified = await verifyOrgApiKeyHeader(authHeader);
     if (!verified) {
       return NextResponse.json({ error: "Invalid API key." }, { status: 401 });
     }
-    tenantFilter = eq(hitlCheckpoints.orgId, verified.orgId);
+    tenant = { kind: "org", orgId: verified.orgId };
   } else {
     const ctx = await resolveWorkspaceContext();
     if (!ctx || ctx.kind === "readonly_preview") {
       return NextResponse.json({ error: "Authentication required." }, { status: 401 });
     }
-    tenantFilter =
-      ctx.kind === "org"
-        ? eq(hitlCheckpoints.orgId, ctx.orgId)
-        : eq(hitlCheckpoints.sandboxId, ctx.sandboxId);
+    tenant = ctx;
   }
 
-  await db.update(hitlCheckpoints).set({
-    state: "EXPIRED", updatedAt: sql`clock_timestamp()`, version: sql`${hitlCheckpoints.version} + 1`,
-  }).where(and(eq(hitlCheckpoints.id, id), tenantFilter,
-    eq(hitlCheckpoints.state, "PENDING_APPROVAL"), sql`${hitlCheckpoints.expiresAt} <= clock_timestamp()`));
+  await expireHitlCheckpoints(tenant);
+  scheduleHitlMaintenance();
 
+  const tenantFilter =
+    tenant.kind === "org"
+      ? eq(hitlCheckpoints.orgId, tenant.orgId)
+      : eq(hitlCheckpoints.sandboxId, tenant.sandboxId);
   const [cp] = await db
     .select()
     .from(hitlCheckpoints)

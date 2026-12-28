@@ -9,7 +9,7 @@ import {
   SandboxWriteCapError,
 } from "@/dal/traces";
 import { db } from "@/db";
-import { hitlCheckpoints, sandboxTenants, spans, traces } from "@/db/schema";
+import { hitlCheckpoints, hitlDeliveries, sandboxTenants, spans, traces } from "@/db/schema";
 import { redactPiiInValue } from "@/lib/guardrails";
 
 const MAX_EDITED_PAYLOAD_BYTES = 16_384;
@@ -65,6 +65,8 @@ export interface HitlCheckpointDto {
   workerStatus: "succeeded" | "failed" | null;
   workerTraceId: string | null;
   workerReportedAt: string | null;
+  /** How far the message to the requester's callback URL got, or null without one. */
+  webhookStatus: string | null;
   createdAt: string;
   updatedAt: string;
   decidedAt: string | null;
@@ -139,6 +141,7 @@ function mapCheckpointRow(row: typeof hitlCheckpoints.$inferSelect): HitlCheckpo
     workerStatus: row.workerStatus ?? null,
     workerTraceId: row.workerTraceId ?? null,
     workerReportedAt: row.workerReportedAt ? row.workerReportedAt.toISOString() : null,
+    webhookStatus: row.webhookStatus ?? null,
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
     decidedAt: row.decidedAt ? row.decidedAt.toISOString() : null,
@@ -210,18 +213,40 @@ export async function getHitlCheckpointsDelta(
   return rows.map(mapCheckpointRow);
 }
 
-export async function expireHitlCheckpoints(ctx: WorkspaceContext) {
-  if (ctx.kind === "readonly_preview") return;
+type Tenant = { kind: "org"; orgId: string } | { kind: "sandbox"; sandboxId: string };
+
+/**
+ * Expires every overdue request of one workspace. The same statement closes the traces those
+ * requests opened and saves a message for each callback URL. Returns how many requests expired.
+ */
+export async function expireHitlCheckpoints(ctx: Tenant | { kind: "readonly_preview" }): Promise<number> {
+  if (ctx.kind === "readonly_preview") return 0;
   // Lock the entire candidate set before the per-tenant sequence trigger runs.
   // Skip an operator's locked row so expiry never waits on a row while holding
   // that operator's tenant sequence lock. A later poll reconciles skipped rows.
   const tenantFilter = ctx.kind === "org" ? eq(hitlCheckpoints.orgId, ctx.orgId) : eq(hitlCheckpoints.sandboxId, ctx.sandboxId);
-  await db.execute(sql`WITH expired AS MATERIALIZED (
+  const result = await db.execute(sql`WITH overdue AS MATERIALIZED (
     SELECT id FROM ${hitlCheckpoints} WHERE ${tenantFilter}
       AND state = 'PENDING_APPROVAL' AND expires_at <= clock_timestamp()
     FOR UPDATE SKIP LOCKED
-  ) UPDATE ${hitlCheckpoints} SET state = 'EXPIRED', updated_at = clock_timestamp(),
-    version = version + 1 FROM expired WHERE ${hitlCheckpoints.id} = expired.id`);
+  ), expired AS (
+    UPDATE ${hitlCheckpoints} SET state = 'EXPIRED', updated_at = clock_timestamp(),
+      version = version + 1 FROM overdue WHERE ${hitlCheckpoints.id} = overdue.id
+    RETURNING ${hitlCheckpoints.id} AS id, ${hitlCheckpoints.traceId} AS trace_id,
+      ${hitlCheckpoints.spanId} AS span_id, ${hitlCheckpoints.callbackUrl} AS callback_url
+  ), closed_spans AS (
+    UPDATE ${spans} SET status = 'blocked', attributes_json = attributes_json || '{"decision":"expired"}'::jsonb
+    FROM expired WHERE ${spans.id} = expired.span_id AND ${spans.status} = 'pending_approval'
+  ), closed_traces AS (
+    UPDATE ${traces} SET status = 'blocked' FROM expired
+    WHERE ${traces.id} = expired.trace_id AND expired.span_id IS NOT NULL
+      AND ${traces.isFixtureBase} = false AND ${traces.status} = 'pending_approval'
+  ), messages AS (
+    INSERT INTO ${hitlDeliveries} (checkpoint_id, event)
+    SELECT id, 'expired' FROM expired WHERE callback_url IS NOT NULL
+    ON CONFLICT DO NOTHING
+  ) SELECT id FROM expired`);
+  return result.rows.length;
 }
 
 type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
@@ -256,8 +281,6 @@ export async function decideHitlCheckpoint(
 ): Promise<{
   checkpoint: HitlCheckpointDto;
   resumedSpanId: string | null;
-  callbackUrl: string | null;
-  callbackSecret: string | null;
 }> {
   assertCapability(ctx, "hitl:decide");
   if (ctx.kind === "readonly_preview") {
@@ -442,8 +465,11 @@ export async function decideHitlCheckpoint(
           },
         });
       }
-      return { updatedCheckpoint, resumedSpanId: null,
-        callbackUrl: existing.callbackUrl ?? null, callbackSecret: existing.callbackSecret ?? null };
+      if (existing.callbackUrl) {
+        // Saved with the decision, so a crash before the first send loses nothing.
+        await tx.insert(hitlDeliveries).values({ checkpointId: existing.id, event: "decided" }).onConflictDoNothing();
+      }
+      return { updatedCheckpoint, resumedSpanId: null };
     }
 
     const [rootSpan] = await tx
@@ -515,15 +541,11 @@ export async function decideHitlCheckpoint(
     return {
       updatedCheckpoint,
       resumedSpanId,
-      callbackUrl: existing.callbackUrl ?? null,
-      callbackSecret: existing.callbackSecret ?? null,
     };
   });
 
   return {
     checkpoint: mapCheckpointRow(txOutcome.updatedCheckpoint),
     resumedSpanId: txOutcome.resumedSpanId,
-    callbackUrl: txOutcome.callbackUrl,
-    callbackSecret: txOutcome.callbackSecret,
   };
 }

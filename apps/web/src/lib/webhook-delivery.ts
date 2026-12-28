@@ -3,9 +3,6 @@ import crypto from "node:crypto";
 import dns from "node:dns/promises";
 import net from "node:net";
 import https from "node:https";
-import { eq } from "drizzle-orm";
-import { db } from "@/db";
-import { hitlCheckpoints } from "@/db/schema";
 
 function parseIpv4Octets(ip: string): [number, number, number, number] | null {
   const parts = ip.split(".");
@@ -165,7 +162,7 @@ export function isPrivateOrReservedIp(ip: string): boolean {
 
 export async function validateSafeCallbackUrl(
   rawUrl: string
-): Promise<{ ok: true; url: string; address: string; family: number } | { ok: false; error: string }> {
+): Promise<{ ok: true; url: string; address: string; family: number } | { ok: false; error: string; temporary?: true }> {
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
@@ -207,7 +204,7 @@ export async function validateSafeCallbackUrl(
   try {
     const records = await dns.lookup(unbracketed, { all: true });
     if (records.length === 0) {
-      return { ok: false, error: "callbackUrl hostname could not be resolved." };
+      return { ok: false, error: "callbackUrl hostname could not be resolved.", temporary: true };
     }
     for (const rec of records) {
       if (isPrivateOrReservedIp(rec.address)) {
@@ -216,7 +213,7 @@ export async function validateSafeCallbackUrl(
     }
     return { ok: true, url: parsed.toString(), address: records[0]!.address, family: records[0]!.family };
   } catch {
-    return { ok: false, error: "Failed to resolve callbackUrl DNS." };
+    return { ok: false, error: "Failed to resolve callbackUrl DNS.", temporary: true };
   }
 }
 
@@ -240,64 +237,49 @@ export async function postValidatedWebhook(
   });
 }
 
-export async function deliverSignedHitlWebhook(params: {
-  checkpointId: string;
+export type WebhookOutcome =
+  | { result: "delivered" }
+  | { result: "retry" | "blocked"; error: "no_response" | "bad_status" | "dns_failed" | "unsafe_url" };
+
+/**
+ * Signs and sends one message. A short second try covers a dropped connection; anything longer is
+ * the caller's job. The signature is made here, so a message sent hours later has a fresh time.
+ */
+export async function sendSignedWebhook(params: {
   callbackUrl: string;
   signingSecret: string;
   payload: Record<string, unknown>;
-}): Promise<{ delivered: boolean }> {
-  const secret = params.signingSecret?.trim() ?? "";
-  if (secret.length < 16) {
-    await db
-      .update(hitlCheckpoints)
-      .set({ webhookStatus: "missing_secret", updatedAt: new Date() })
-      .where(eq(hitlCheckpoints.id, params.checkpointId));
-    return { delivered: false };
-  }
-
+  headers?: Record<string, string>;
+}): Promise<WebhookOutcome> {
   const check = await validateSafeCallbackUrl(params.callbackUrl);
   if (!check.ok) {
-    await db
-      .update(hitlCheckpoints)
-      .set({ webhookStatus: "blocked_ssrf", updatedAt: new Date() })
-      .where(eq(hitlCheckpoints.id, params.checkpointId));
-    return { delivered: false };
+    return check.temporary
+      ? { result: "retry", error: "dns_failed" }
+      : { result: "blocked", error: "unsafe_url" };
   }
 
   const body = JSON.stringify(params.payload);
   const timestampSec = Math.floor(Date.now() / 1000);
   const signature = crypto
-    .createHmac("sha256", secret)
+    .createHmac("sha256", params.signingSecret)
     .update(`${timestampSec}.${body}`)
     .digest("hex");
 
-  let delivered = false;
+  let error: "no_response" | "bad_status" = "no_response";
   for (let attempt = 0; attempt < 2; attempt += 1) {
+    if (attempt > 0) await new Promise((resolve) => setTimeout(resolve, 400));
     try {
       const ok = await postValidatedWebhook(check, body, {
-          "Content-Type": "application/json",
-          "X-Spanrail-Timestamp": String(timestampSec),
-          "X-Spanrail-Signature": `t=${timestampSec},v1=${signature}`,
+        ...params.headers,
+        "Content-Type": "application/json",
+        "X-Spanrail-Timestamp": String(timestampSec),
+        "X-Spanrail-Signature": `t=${timestampSec},v1=${signature}`,
       });
-      if (ok) {
-        delivered = true;
-        break;
-      }
+      if (ok) return { result: "delivered" };
+      error = "bad_status";
     } catch {
-      // Retry once
-    }
-    if (attempt === 0) {
-      await new Promise((resolve) => setTimeout(resolve, 400));
+      error = "no_response";
     }
   }
-
-  await db
-    .update(hitlCheckpoints)
-    .set({
-      webhookStatus: delivered ? "delivered" : "failed",
-      updatedAt: new Date(),
-    })
-    .where(eq(hitlCheckpoints.id, params.checkpointId));
-
-  return { delivered };
+  return { result: "retry", error };
 }

@@ -452,8 +452,38 @@ export const hitlCheckpoints = pgTable(
     index("idx_hitl_updated_seq").on(table.updatedAt.desc(), table.seq.desc()),
     index("idx_hitl_trace_id").on(table.traceId),
     index("idx_hitl_worker_trace_id").on(table.workerTraceId),
+    index("idx_hitl_overdue")
+      .on(table.expiresAt)
+      .where(sql`${table.state} = 'PENDING_APPROVAL' AND ${table.expiresAt} IS NOT NULL`),
     index("idx_hitl_org_change").on(table.orgId, table.changeSeq),
     index("idx_hitl_sandbox_change").on(table.sandboxId, table.changeSeq),
+  ]
+);
+
+/** One signed message to a requester's callback URL. It is kept until it arrives or is given up. */
+export const hitlDeliveries = pgTable(
+  "hitl_deliveries",
+  {
+    id: uuid("id").primaryKey().defaultRandom(),
+    checkpointId: uuid("checkpoint_id")
+      .notNull()
+      .references(() => hitlCheckpoints.id, { onDelete: "cascade" }),
+    event: text("event").$type<"decided" | "expired">().notNull(),
+    status: text("status").$type<"pending" | "delivered" | "failed" | "blocked">().notNull().default("pending"),
+    attempts: integer("attempts").notNull().default(0),
+    nextAttemptAt: timestamp("next_attempt_at", { withTimezone: true }).notNull().defaultNow(),
+    lastAttemptAt: timestamp("last_attempt_at", { withTimezone: true }),
+    lastError: text("last_error"),
+    deliveredAt: timestamp("delivered_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    check("chk_hitl_delivery_event", sql`${table.event} IN ('decided','expired')`),
+    check("chk_hitl_delivery_status", sql`${table.status} IN ('pending','delivered','failed','blocked')`),
+    check("chk_hitl_delivery_attempts", sql`${table.attempts} >= 0`),
+    uniqueIndex("uq_hitl_delivery_event").on(table.checkpointId, table.event),
+    index("idx_hitl_delivery_due").on(table.nextAttemptAt).where(sql`${table.status} = 'pending'`),
   ]
 );
 

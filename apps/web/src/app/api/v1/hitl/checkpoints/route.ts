@@ -10,6 +10,7 @@ import {
   verifyOrgApiKeyHeader,
 } from "@/dal/context";
 import { PayloadValidationError, sanitizeEditedPayload } from "@/dal/hitl";
+import { scheduleHitlMaintenance } from "@/dal/hitl-messages";
 import { consumeRateLimitBucket } from "@/dal/sandbox";
 import { NotFoundError, QuotaExceededError, reserveOrgTraceQuota, SandboxWriteCapError } from "@/dal/traces";
 import { REQUEST_TRACE_MODEL } from "@/dal/worker-reports";
@@ -250,6 +251,7 @@ export async function POST(request: NextRequest) {
 
     revalidateTag(`hitl:${target.tenantKey}`, { expire: 0 });
     revalidateTag(`traces:${target.tenantKey}`, { expire: 0 });
+    scheduleHitlMaintenance();
 
     return NextResponse.json(
       {

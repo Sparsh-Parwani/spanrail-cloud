@@ -26,7 +26,10 @@ export function generateWebhookSigningSecret(): string {
 }
 
 export async function ensureTenantWebhookSigningSecret(
-  ctx: WorkspaceContext
+  ctx:
+    | { kind: "org"; orgId: string }
+    | { kind: "sandbox"; sandboxId: string }
+    | { kind: "readonly_preview" }
 ): Promise<string> {
   if (ctx.kind === "readonly_preview") {
     return "whsec_preview_readonly_placeholder";

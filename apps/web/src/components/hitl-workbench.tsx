@@ -28,7 +28,7 @@ import {
   type AgentScenario,
 } from "@/components/workspace-live-context";
 import type { HitlCheckpointDto } from "@/dal/hitl";
-import { getApprovalStatus, getSpendImpact, type ApprovalTone } from "@/lib/approval-view";
+import { getApprovalStatus, getMessageStatus, getSpendImpact, type ApprovalTone } from "@/lib/approval-view";
 import {
   formatCents,
   formatConfidence,
@@ -109,6 +109,7 @@ function getOutcomeSentence(checkpoint: HitlCheckpointDto): string {
 
 /** What happened to an SDK request after it left the pending list. */
 function ExternalOutcome({ checkpoint }: { checkpoint: HitlCheckpointDto }) {
+  const messageStatus = getMessageStatus(checkpoint);
   const linkClass =
     "inline-flex min-h-11 items-center gap-1.5 text-[13px] text-[var(--accent-brand-text)] underline";
   return (
@@ -128,6 +129,7 @@ function ExternalOutcome({ checkpoint }: { checkpoint: HitlCheckpointDto }) {
       {checkpoint.decisionNote ? (
         <p className="text-[12px] text-[var(--ink-secondary)]">Note: {checkpoint.decisionNote}</p>
       ) : null}
+      {messageStatus ? <p className="text-[12px] text-[var(--ink-secondary)]">{messageStatus}</p> : null}
       {checkpoint.workerTraceId ? (
         <Link href={`/?trace=${encodeURIComponent(checkpoint.workerTraceId)}`} className={linkClass}>
           <span>Open the worker&apos;s trace</span>
