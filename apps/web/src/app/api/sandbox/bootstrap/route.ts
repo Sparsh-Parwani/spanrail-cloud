@@ -49,6 +49,23 @@ function buildTrustedRedirectUrl(request: NextRequest, nextPath: string): URL {
   return new URL(nextPath, getAppBaseUrl());
 }
 
+/** A person opening the demo gets a page. A script asking for data gets JSON. */
+function wantsPage(request: NextRequest): boolean {
+  return (
+    request.headers.get("sec-fetch-dest")?.toLowerCase() === "document" ||
+    (request.headers.get("accept") ?? "").includes("text/html")
+  );
+}
+
+function redirectToBusyPage(request: NextRequest, params: Record<string, string>): NextResponse {
+  const response = NextResponse.redirect(
+    buildTrustedRedirectUrl(request, `/demo-busy?${new URLSearchParams(params)}`),
+    303
+  );
+  response.headers.set("Cache-Control", "no-store");
+  return response;
+}
+
 export async function GET(request: NextRequest) {
   // Reject cross-site <img src>, <script src>, or non-document fetches trying to mint DB rows
   const secFetchDest = request.headers.get("sec-fetch-dest")?.toLowerCase();
@@ -100,17 +117,23 @@ export async function GET(request: NextRequest) {
     return response;
   } catch (error) {
     if (error instanceof SandboxRateLimitError) {
+      if (wantsPage(request)) {
+        const until = String(Math.ceil(error.resetAt.getTime() / 1000));
+        return redirectToBusyPage(request, { until, next: nextPath });
+      }
+      const retryAfterSeconds = Math.max(1, Math.ceil((error.resetAt.getTime() - Date.now()) / 1000));
       return NextResponse.json(
         {
           error: error.message,
           code: "SANDBOX_RATE_LIMITED",
           resetAt: error.resetAt.toISOString(),
         },
-        { status: 429 }
+        { status: 429, headers: { "Retry-After": String(retryAfterSeconds) } }
       );
     }
 
     console.error("[sandbox] Bootstrap failed:", error);
+    if (wantsPage(request)) return redirectToBusyPage(request, { reason: "error", next: nextPath });
     return NextResponse.json(
       { error: "Unable to provision isolated sandbox workspace." },
       { status: 500 }
