@@ -193,6 +193,22 @@ describe("the worker's result", () => {
     expect(await read(key, checkpointId)).toMatchObject({ workerStatus: "succeeded" });
   });
 
+  it("reads the result from an OpenTelemetry span", async () => {
+    const ctx = await createWorkspace();
+    const key = await createApiKey(ctx);
+    const { checkpointId } = await request(key);
+    await decide(ctx, checkpointId);
+    const startNs = Date.now() * 1_000_000;
+    const answer = await sendOtlp(apiRequest("/api/v1/otlp/v1/traces", { key, body: { resourceSpans: [{ scopeSpans: [{ spans: [{
+      traceId: "4bf92f3577b34da6a3ce929d0e0e4736", spanId: "00f067aa0ba902b7", name: "tool.issue_refund",
+      startTimeUnixNano: String(startNs), endTimeUnixNano: String(startNs + 20_000_000), status: { code: 2 },
+      attributes: [{ key: "spanrail.checkpoint_id", value: { stringValue: checkpointId } }],
+    }] }] }] } }));
+    expect(answer.status).toBe(200);
+    expect((await answer.json()).spanrail.linkedCheckpointIds).toEqual([checkpointId]);
+    expect(await read(key, checkpointId)).toMatchObject({ workerStatus: "failed" });
+  });
+
   it("ignores a report for a request that is undecided, rejected or in another workspace", async () => {
     const ctx = await createWorkspace();
     const other = await createWorkspace();
