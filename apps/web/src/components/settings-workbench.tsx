@@ -188,7 +188,7 @@ export function SettingsWorkbench({ initialData }: { initialData: SettingsInitia
               Settings &amp; guardrails
             </h1>
             <p className="mt-0.5 text-[13px] text-[var(--ink-secondary)]">
-              Live tenant policies wired directly into ingestion and the HITL gate, plus webhook signing secrets, org API keys, and RBAC roles.
+              Guardrails, signing secret, API keys and roles for this workspace.
             </p>
           </div>
           {isOrg ? (
@@ -259,7 +259,11 @@ export function SettingsWorkbench({ initialData }: { initialData: SettingsInitia
             ))}
           </div>
 
-          <div className="grid grid-cols-1 gap-4 border-t border-[var(--border-whisper)] pt-4 md:grid-cols-2">
+          <p className="border-t border-[var(--border-whisper)] pt-4 text-[13px] text-[var(--ink-secondary)]">
+            Only the demo agent uses these two limits. Your own agent pauses when your code calls{" "}
+            <code className="font-mono text-[12px] text-[var(--ink-primary)]">requestApproval</code>.
+          </p>
+          <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
             <div className="space-y-2">
               <div className="flex items-center justify-between">
                 <span id="spend-threshold-label" className="text-[12px] font-medium text-[var(--ink-primary)]">

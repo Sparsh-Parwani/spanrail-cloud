@@ -103,19 +103,37 @@ const spanrail = createSpanrail({
   service: "refund-agent",
 });
 
-// Pause any external agent cleanly in Postgres and notify operators via SSE
+// Your code decides when to ask. The same key never makes a second request.
 const pending = await spanrail.requestApproval({
+  idempotencyKey: "refund-ORD-88412",
   toolName: "issue_refund",
-  riskReason: "Refund ($1,420.00) exceeds $500 automated policy cap",
+  riskReason: "Refund of $1,420.00 is over our $500 limit",
   estimatedImpactCents: 142_000,
   proposedPayload: { order_id: "ORD-88412", amount_cents: 142_000 },
   callbackUrl: "https://api.your-app.com/webhooks/spanrail-hitl", // Signed X-Spanrail-Signature
   ttlSeconds: 3600,
 });
 
-// Or poll cleanly in background workers
-const decision = await spanrail.awaitApproval(pending.checkpointId);
-console.log(decision.state, decision.editedPayload ?? decision.proposedPayload);`,
+// Or wait here. The SDK asks less often the longer it takes.
+const decision = await spanrail.awaitApproval(pending.checkpointId, { timeoutMs: 3_600_000 });
+
+if (decision.state === "APPROVED" || decision.state === "EDITED_APPROVED") {
+  // checkpointId connects the result to the request, so the queue shows how it ended.
+  const trace = spanrail.startTrace({
+    model: "none",
+    provider: "custom",
+    checkpointId: pending.checkpointId,
+  });
+  try {
+    await issueRefund(decision.editedPayload ?? decision.proposedPayload); // your own function
+    trace.end({ status: "ok" });
+  } catch (error) {
+    trace.end({ status: "error" });
+    throw error;
+  }
+}
+
+await spanrail.shutdown();`,
   otlp: `// Standard OpenTelemetry GenAI Semantic Conventions (OTLP/HTTP JSON)
 await fetch("https://spanrail-cloud.vercel.app/api/v1/otlp/v1/traces", {
   method: "POST",
@@ -312,7 +330,7 @@ export function SdkQuickstart() {
         <section className="overflow-hidden rounded-lg border border-[var(--border-whisper)] bg-[var(--bg-surface-solid)]">
           <div className="flex items-center justify-between border-b border-[var(--border-whisper)] px-3.5 py-2">
             <span className="font-mono text-[11px] text-[var(--ink-muted)]">Install from checkout · npm publication pending</span>
-            <CopyCodeButton text={`git clone https://github.com/Sparsh-Parwani/spanrail-cloud.git\ncd spanrail-cloud\npnpm install --frozen-lockfile\npnpm --filter @spanrail/sdk build\npnpm --filter @spanrail/sdk pack --pack-destination C:/dev/spanrail-sdk-package\n# Run in your project:\npnpm add C:/dev/spanrail-sdk-package/spanrail-sdk-0.2.0.tgz`} />
+            <CopyCodeButton text={`git clone https://github.com/Sparsh-Parwani/spanrail-cloud.git\ncd spanrail-cloud\npnpm install --frozen-lockfile\npnpm --filter @spanrail/sdk build\npnpm --filter @spanrail/sdk pack --pack-destination C:/dev/spanrail-sdk-package\n# Run in your project:\npnpm add C:/dev/spanrail-sdk-package/spanrail-sdk-0.3.0.tgz`} />
           </div>
           <pre className="overflow-x-auto px-3.5 py-3 font-mono text-[13px] text-[var(--accent-brand-text)]">
             {`git clone https://github.com/Sparsh-Parwani/spanrail-cloud.git
@@ -321,7 +339,7 @@ pnpm install --frozen-lockfile
 pnpm --filter @spanrail/sdk build
 pnpm --filter @spanrail/sdk pack --pack-destination C:/dev/spanrail-sdk-package
 # Run in your project:
-pnpm add C:/dev/spanrail-sdk-package/spanrail-sdk-0.2.0.tgz`}
+pnpm add C:/dev/spanrail-sdk-package/spanrail-sdk-0.3.0.tgz`}
           </pre>
         </section>
 

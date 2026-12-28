@@ -208,7 +208,9 @@ function HitlDecisionPane({
     checkpoint,
     isPending && actionMode === "edit" && parsedEdit.ok ? parsedEdit.value : null
   );
-  const exceedsSpend = impact.cents !== null && impact.cents > spendThresholdCents;
+  // The workspace limits decide for the demo agent only, so an SDK request is not judged by them.
+  const isSdk = checkpoint.sourceKind === "sdk";
+  const exceedsSpend = !isSdk && impact.cents !== null && impact.cents > spendThresholdCents;
   const confidenceBps = checkpoint.confidenceBps;
   const belowConfidence = confidenceBps !== null && confidenceBps < minConfidenceBps;
 
@@ -270,7 +272,7 @@ function HitlDecisionPane({
             <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-[var(--accent-spark)]" aria-hidden="true" />
             <div className="space-y-1">
               <p className="text-[12px] font-semibold text-[var(--accent-spark)]">
-                Policy gate interception
+                {isSdk ? "Why the agent asks" : "Policy gate interception"}
               </p>
               <p className="text-[13px] leading-relaxed text-[var(--ink-primary)]">
                 {checkpoint.riskReason}
@@ -283,9 +285,11 @@ function HitlDecisionPane({
           <div className="rounded-lg border border-[var(--border-whisper)] bg-[var(--bg-canvas)] p-3">
             <div className="flex items-center justify-between text-[11px]">
               <span className="text-[var(--ink-muted)]">Estimated spend impact</span>
-              <span className="font-mono text-[var(--ink-secondary)]">
-                Policy cap {formatCents(spendThresholdCents)}
-              </span>
+              {isSdk ? null : (
+                <span className="font-mono text-[var(--ink-secondary)]">
+                  Policy cap {formatCents(spendThresholdCents)}
+                </span>
+              )}
             </div>
             <p
               className={
@@ -302,14 +306,16 @@ function HitlDecisionPane({
           <div className="rounded-lg border border-[var(--border-whisper)] bg-[var(--bg-canvas)] p-3">
             <div className="flex items-center justify-between text-[11px]">
               <span className="text-[var(--ink-muted)]">Model confidence</span>
-              <span className="font-mono text-[var(--ink-secondary)]">
-                Min {formatConfidence(minConfidenceBps)}
-              </span>
+              {isSdk ? null : (
+                <span className="font-mono text-[var(--ink-secondary)]">
+                  Min {formatConfidence(minConfidenceBps)}
+                </span>
+              )}
             </div>
             <p
               className={
-                confidenceBps === null
-                  ? "mt-1.5 font-mono text-[18px] font-semibold text-[var(--ink-secondary)]"
+                confidenceBps === null || isSdk
+                  ? "tabular-telemetry mt-1.5 font-mono text-[18px] font-semibold text-[var(--ink-primary)]"
                   : belowConfidence
                     ? "tabular-telemetry mt-1.5 font-mono text-[18px] font-semibold text-[var(--status-fail)]"
                     : "tabular-telemetry mt-1.5 font-mono text-[18px] font-semibold text-[var(--status-pass)]"
@@ -321,9 +327,11 @@ function HitlDecisionPane({
               {confidenceBps === null ? null : (
                 <div
                   className={
-                    belowConfidence
-                      ? "h-full origin-left rounded-full bg-[var(--status-fail)]"
-                      : "h-full origin-left rounded-full bg-[var(--status-pass)]"
+                    isSdk
+                      ? "h-full origin-left rounded-full bg-[var(--ink-secondary)]"
+                      : belowConfidence
+                        ? "h-full origin-left rounded-full bg-[var(--status-fail)]"
+                        : "h-full origin-left rounded-full bg-[var(--status-pass)]"
                   }
                   style={{ transform: `scaleX(${Math.max(0.04, confidenceBps / 10000)})` }}
                 />

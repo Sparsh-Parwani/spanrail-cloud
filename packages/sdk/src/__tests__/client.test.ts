@@ -9,7 +9,7 @@ import {
   verifyHitlWebhookSignature,
 } from "../index";
 
-describe("@spanrail/sdk v0.2 client & inline guardrails", () => {
+describe("@spanrail/sdk client & inline guardrails", () => {
   it("counts a retry once while accepting new telemetry within the queue bound", async () => {
     let calls = 0;
     let release: (() => void) | undefined;

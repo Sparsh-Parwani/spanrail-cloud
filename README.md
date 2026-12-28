@@ -2,7 +2,7 @@
 
 # Spanrail Cloud
 
-**Open-source, multi-tenant AI agent observability, inline guardrails, real-time Human-in-the-Loop governance, and prompt-diff evaluations — paired with `@spanrail/sdk` v0.2.**
+**Open-source, multi-tenant AI agent observability, inline guardrails, real-time Human-in-the-Loop governance, and prompt-diff evaluations — paired with `@spanrail/sdk` v0.3.**
 
 [![CI](https://github.com/Sparsh-Parwani/spanrail-cloud/actions/workflows/ci.yml/badge.svg)](https://github.com/Sparsh-Parwani/spanrail-cloud/actions/workflows/ci.yml)
 [![Next.js 16.5](https://img.shields.io/badge/Next.js-16.5-050b0f?style=flat&logo=nextdotjs&logoColor=f0f5f7)](https://nextjs.org)
@@ -59,26 +59,34 @@ Production tool-calling agents fail silently on PII leaks, infinite tool loops, 
 | Surface | Engineering Implementation | Route |
 | --- | --- | --- |
 | **10,000-Row Virtualized Ledger** | Captured query-plan evidence for pushed-down Hybrid CTE (`DESC NULLS LAST`), `@tanstack/react-table` + `@tanstack/react-virtual` + `@tanstack/react-query`, `pg_trgm` GIN search, GPU-composited span waterfall drawer (`?trace=<id>`), trace-to-eval promotion, Immediate optimistic Star/Review rollback | [`/`](https://spanrail-cloud.vercel.app) |
-| **Live HITL Approval Queue & External API** | Stateless Postgres checkpoint state machine pushed over visibility-aware SSE (`GET /api/hitl/stream`), external SDK endpoints (`POST /api/v1/hitl/checkpoints`, `GET /api/v1/hitl/checkpoints/[id]`), DNS-pinned HTTPS signed `whsec_*` HMAC webhooks, WCAG 2.1.4 modifier chords (`Alt+A`/`Alt+E`/`Alt+X`, `Alt+N`), atomic optimistic version locking (`409`) | [`/hitl`](https://spanrail-cloud.vercel.app/hitl) |
+| **Live HITL Approval Queue & External API** | Stateless Postgres checkpoint state machine pushed over visibility-aware SSE (`GET /api/hitl/stream`), external SDK endpoints (`POST /api/v1/hitl/checkpoints`, `GET /api/v1/hitl/checkpoints/[id]`), DNS-pinned HTTPS signed `whsec_*` HMAC webhooks, WCAG 2.1.4 modifier chords (`Alt+A`/`Alt+E`/`Alt+X`, `Alt+N`), atomic optimistic version locking (`409`), idempotent requests (`Idempotency-Key`), saved messages retried for about a day, and the worker's own result on each request | [`/hitl`](https://spanrail-cloud.vercel.app/hitl) |
 | **Hybrid Prompt-Diff Evals & CI Gate** | Side-by-side `Prompt v14` vs `Prompt v15` diff + output diff inspector, custom `eval_test_cases` dataset (`mustContain`/`mustNotContain`/PII/JSON graders), NDJSON streaming across server-capped Gemini, ephemeral BYOK, or deterministic replay, plus CI API (`POST /api/v1/evals/run`) | [`/evals`](https://spanrail-cloud.vercel.app/evals) |
-| **`@spanrail/sdk` v0.2 & OTLP GenAI** | Zero-dependency TypeScript SDK with in-process `guardTool` & `createGuardrailMiddleware` (pre-LLM Luhn PII masking, loop abort, spend cap), full Vercel AI SDK 7+ lifecycle observer, `verifyHitlWebhookSignature`, and standard OTLP/HTTP GenAI ingestion (`POST /api/v1/otlp/v1/traces`) | [`/sdk`](https://spanrail-cloud.vercel.app/sdk) |
+| **`@spanrail/sdk` v0.3 & OTLP GenAI** | Zero-dependency TypeScript SDK with in-process `guardTool` & `createGuardrailMiddleware` (pre-LLM Luhn PII masking, loop abort, spend cap), full Vercel AI SDK 7+ lifecycle observer, `verifyHitlWebhookSignature`, and standard OTLP/HTTP GenAI ingestion (`POST /api/v1/otlp/v1/traces`) | [`/sdk`](https://spanrail-cloud.vercel.app/sdk) |
 | **Metered Billing & Idempotency** | Atomic SQL trace quota enforcement (`402` when exhausted) with automatic monthly rollover, server-verified Polar.sh checkout (`createOrgCheckoutAction`), payer-to-org admin verification, and transactional `ON CONFLICT (webhook_id) DO NOTHING` deduplication | [`/billing`](https://spanrail-cloud.vercel.app/billing) |
-| **Policies, Exact Prompt Cache, RBAC & Keys** | Better Auth `1.7+` organizations (`owner`, `admin`, `approver`, `viewer`) with DB-backed rate limiting, hashed `sr_live_*` API keys, rotatable `whsec_*` webhook signing secrets, wired `semantic_cache_entries`, and a `503` failure-injection switch | [`/settings`](https://spanrail-cloud.vercel.app/settings) |
+| **Policies, Exact Prompt Cache, RBAC & Keys** | Better Auth `1.7+` organizations (`owner`, `admin`, `approver`, `viewer`) with DB-backed rate limiting, hashed `sr_live_*` API keys, rotatable `whsec_*` webhook signing secrets shown once, an exact prompt cache, and a `503` failure-injection switch | [`/settings`](https://spanrail-cloud.vercel.app/settings) |
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-  SDK["@spanrail/sdk v0.2 / OTLP GenAI"] -->|"POST /api/v1/traces"| Guard["Inline Guardrails (Luhn PII + Loop Breaker)"]
+  SDK["@spanrail/sdk v0.3 / OTLP GenAI"] -->|"POST /api/v1/traces"| Guard["Inline Guardrails (Luhn PII + Loop Breaker)"]
   Guard -->|"Idempotency + Atomic Quota"| PG[("Neon Postgres")]
   Guard -->|"Async usage event"| Polar["Polar.sh Sandbox"]
-  Agent["Vercel AI SDK 7+ Agent"] -->|"Semantic Cache / Policy Gate"| CP["hitl_checkpoints (PENDING_APPROVAL)"]
+  Agent["Demo agent"] -->|"Exact Prompt Cache / Spend and Confidence Limits"| CP["hitl_checkpoints (PENDING_APPROVAL)"]
+  Worker["Your agent"] -->|"requestApproval (your code decides when)"| CP
   CP -->|"Indexed Cursor SSE"| Queue["/hitl Operator Inbox"]
-  Queue -->|"Alt+A / Alt+E / Alt+X"| Resume["Atomic Resumption + Signed whsec_* Webhook"]
-  Resume --> PG
+  Queue -->|"Alt+A / Alt+E / Alt+X"| Decision["Saved decision + saved message"]
+  Decision -->|"Signed webhook, retried for about a day"| Worker
+  Worker -->|"Trace with checkpointId"| Result["worker succeeded / worker failed"]
+  Result --> Queue
+  Decision --> PG
 ```
 
-## `@spanrail/sdk` v0.2 Quickstart
+The cache is an exact prompt cache: it answers only when the prompt, model, provider and policy are the same. The table keeps its older name, `semantic_cache_entries`.
+
+The spend and confidence limits in Settings apply to the demo agent only. A call from the SDK never triggers them: your own code calls `requestApproval` when it wants a person to decide.
+
+## `@spanrail/sdk` v0.3 Quickstart
 
 ```bash
 git clone https://github.com/Sparsh-Parwani/spanrail-cloud.git
@@ -87,7 +95,7 @@ pnpm install --frozen-lockfile
 pnpm --filter @spanrail/sdk build
 pnpm --filter @spanrail/sdk pack --pack-destination C:/dev/spanrail-sdk-package
 # Run from your consuming project:
-pnpm add C:/dev/spanrail-sdk-package/spanrail-sdk-0.2.0.tgz
+pnpm add C:/dev/spanrail-sdk-package/spanrail-sdk-0.3.0.tgz
 ```
 
 ```ts
@@ -131,7 +139,7 @@ await spanrail.flush();
 
 ## Local Setup
 
-Copy `.env.example` to `apps/web/.env.local` with your Neon Postgres URLs, `>= 32`-char `BETTER_AUTH_SECRET` & `SANDBOX_COOKIE_SECRET`, and Polar sandbox credentials, then run:
+Copy `.env.example` to `apps/web/.env.local` with your Neon Postgres URLs, `>= 32`-char `BETTER_AUTH_SECRET` & `SANDBOX_COOKIE_SECRET`, `SECRET_ENCRYPTION_KEYS` (its form is described in the example file; a production server does not start without it), and Polar sandbox credentials, then run:
 
 ```powershell
 pnpm install
@@ -141,6 +149,12 @@ pnpm --filter web db:seed
 pnpm --filter @spanrail/sdk build
 pnpm --filter web dev
 ```
+
+## Scheduled jobs
+
+`apps/web/vercel.json` runs two jobs once a day, the most a Vercel Hobby plan allows. `/api/cron/hitl-messages` expires overdue approval requests and sends the messages that are due. Between runs, ordinary traffic does the same work: any approval or trace call, a decision, or an open queue. For steady retries without traffic, call that address every few minutes with `Authorization: Bearer <CRON_SECRET>`, from a paid Vercel plan or any other scheduler.
+
+After migrations 0005 to 0008, `pnpm --filter web db:backfill` counts the older rows to update and `--apply` updates them.
 
 ## Author
 
