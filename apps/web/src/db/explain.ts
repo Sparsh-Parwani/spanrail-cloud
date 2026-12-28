@@ -115,7 +115,13 @@ async function captureQueuePlans(db: ReturnType<typeof createDirectDb>["db"]) {
           sql`
             EXPLAIN (ANALYZE, BUFFERS)
             SELECT id FROM hitl_deliveries
-            WHERE status = 'pending' AND next_attempt_at <= statement_timestamp()
+            WHERE status = 'pending' AND next_attempt_at <= statement_timestamp() AND id IN (
+              SELECT q.id FROM (
+                SELECT d.id, d.next_attempt_at, c.org_id IS NULL AS demo,
+                  row_number() OVER (PARTITION BY c.org_id, c.sandbox_id ORDER BY d.next_attempt_at, d.id) AS place
+                FROM hitl_deliveries d JOIN hitl_checkpoints c ON c.id = d.checkpoint_id
+                WHERE d.status = 'pending' AND d.next_attempt_at <= statement_timestamp()
+              ) q WHERE q.place <= 2 ORDER BY q.place, q.demo, q.next_attempt_at LIMIT 10)
             ORDER BY next_attempt_at
             LIMIT 10
             FOR UPDATE SKIP LOCKED
