@@ -154,7 +154,9 @@ pnpm --filter web dev
 
 `apps/web/vercel.json` runs two jobs once a day, the most a Vercel Hobby plan allows. `/api/cron/hitl-messages` expires overdue approval requests and sends the messages that are due. Between runs, ordinary traffic does the same work: any approval or trace call, a decision, or an open queue. For steady retries without traffic, call that address every few minutes with `Authorization: Bearer <CRON_SECRET>`, from a paid Vercel plan or any other scheduler.
 
-After migrations 0005 to 0008, `pnpm --filter web db:backfill` counts the older rows to update and `--apply` updates them.
+After migrations 0005 to 0008, `pnpm --filter web db:backfill` counts the older rows to update and `--apply` updates them. It writes only when it can open a value that the running app sealed, so create one signing secret in the app first. After that, do not go back to a release from before migration 0005: it cannot read sealed values.
+
+A message from a demo workspace is tried once. Every other workspace gets up to nine tries, and at most two messages of one workspace go out in each round, so a busy one cannot hold up the rest.
 
 ## Author
 

@@ -12,6 +12,8 @@ import { sendSignedWebhook, type WebhookOutcome } from "@/lib/webhook-delivery";
 export const RETRY_DELAYS_SECONDS = [60, 300, 900, 3600, 7200, 14_400, 21_600, 43_200];
 export const MAX_ATTEMPTS = RETRY_DELAYS_SECONDS.length + 1;
 const BATCH_SIZE = 10;
+/** A run takes at most this many messages of one workspace, so none can hold up the others. */
+const PER_WORKSPACE = 2;
 const MAINTENANCE_INTERVAL_MS = 30_000;
 
 export type WebhookSender = (params: Parameters<typeof sendSignedWebhook>[0]) => Promise<WebhookOutcome>;
@@ -46,6 +48,13 @@ function buildMessage(checkpoint: Checkpoint, delivery: Delivery): Record<string
  * Two servers never take the same message, and one that dies while sending only delays it.
  */
 async function claimDueDeliveries(checkpointId?: string): Promise<Delivery[]> {
+  // Everyone's first message goes before anyone's second, and organizations before demos.
+  const turn = sql`(SELECT q.id FROM (
+      SELECT d.id, d.next_attempt_at, c.org_id IS NULL AS demo,
+        row_number() OVER (PARTITION BY c.org_id, c.sandbox_id ORDER BY d.next_attempt_at, d.id) AS place
+      FROM hitl_deliveries d JOIN hitl_checkpoints c ON c.id = d.checkpoint_id
+      WHERE d.status = 'pending' AND d.next_attempt_at <= statement_timestamp()
+    ) q WHERE q.place <= ${PER_WORKSPACE} ORDER BY q.place, q.demo, q.next_attempt_at LIMIT ${BATCH_SIZE})`;
   return db.transaction(async (tx) => {
     const due = await tx
       .select({ id: hitlDeliveries.id })
@@ -54,7 +63,7 @@ async function claimDueDeliveries(checkpointId?: string): Promise<Delivery[]> {
         and(
           eq(hitlDeliveries.status, "pending"),
           sql`${hitlDeliveries.nextAttemptAt} <= statement_timestamp()`,
-          checkpointId ? eq(hitlDeliveries.checkpointId, checkpointId) : undefined
+          checkpointId ? eq(hitlDeliveries.checkpointId, checkpointId) : sql`${hitlDeliveries.id} IN ${turn}`
         )
       )
       .orderBy(hitlDeliveries.nextAttemptAt)
@@ -111,15 +120,18 @@ async function deliver(delivery: Delivery, send: WebhookSender): Promise<void> {
     outcome = { result: "retry", error: "not_sent" };
   }
 
+  // A demo workspace belongs to an anonymous visitor, so its messages are tried once.
+  const maxAttempts = checkpoint.sandboxId ? 1 : MAX_ATTEMPTS;
   const status =
     outcome.result === "delivered"
       ? "delivered"
       : outcome.result === "blocked"
         ? "blocked"
-        : delivery.attempts >= MAX_ATTEMPTS
+        : delivery.attempts >= maxAttempts
           ? "failed"
           : "pending";
-  await db
+  // Only the latest try may write its result: a slower, older one comes too late.
+  const saved = await db
     .update(hitlDeliveries)
     .set({
       status,
@@ -127,7 +139,15 @@ async function deliver(delivery: Delivery, send: WebhookSender): Promise<void> {
       deliveredAt: status === "delivered" ? sql`clock_timestamp()` : null,
       updatedAt: sql`clock_timestamp()`,
     })
-    .where(eq(hitlDeliveries.id, delivery.id));
+    .where(
+      and(
+        eq(hitlDeliveries.id, delivery.id),
+        eq(hitlDeliveries.status, "pending"),
+        eq(hitlDeliveries.attempts, delivery.attempts)
+      )
+    )
+    .returning({ id: hitlDeliveries.id });
+  if (saved.length === 0) return;
 
   const shown = status === "blocked" ? "blocked_ssrf" : status === "pending" ? "retrying" : status;
   if (shown !== checkpoint.webhookStatus) {
