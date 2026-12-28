@@ -3,10 +3,25 @@ import {
   redactPiiDeep,
   SpanrailSpendCapError,
 } from "./guardrails";
+import {
+  createTraceSpool,
+  unwatchPendingClient,
+  watchPendingClient,
+  type PendingClient,
+  type TraceBatch,
+} from "./exit";
+import {
+  isRetryableError,
+  isRetryableStatus,
+  parseRetryAfterMs,
+  sleepUnlessAborted,
+  SpanrailHttpError,
+} from "./http";
 import type {
   AISDKLifecycleHooks,
   AISDKStepLike,
   ApprovalCheckpointStatus,
+  AwaitApprovalOptions,
   EndTraceOptions,
   FlushResult,
   InlineGuardrailOptions,
@@ -75,27 +90,6 @@ function capAttributes(attrs: Record<string, unknown> | undefined): Record<strin
   return truncated;
 }
 
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
-}
-
-function isRetryableStatus(status: number): boolean {
-  return status === 429 || (status >= 500 && status <= 599);
-}
-
-function parseRetryAfterMs(headerVal: string | null): number | null {
-  if (!headerVal) return null;
-  const seconds = Number(headerVal.trim());
-  if (Number.isFinite(seconds) && seconds >= 0) {
-    return Math.min(30_000, Math.round(seconds * 1000));
-  }
-  const dateMs = Date.parse(headerVal);
-  if (Number.isFinite(dateMs)) {
-    return Math.min(30_000, Math.max(0, dateMs - Date.now()));
-  }
-  return null;
-}
-
 function tryUnrefTimer(handle: unknown): void {
   if (
     typeof handle === "object" &&
@@ -137,17 +131,107 @@ export function createSpanrail(config: SpanrailConfig): SpanrailClient {
   const maxRetries = Math.max(0, Math.min(5, config.maxRetries ?? 3));
   const retryBaseDelayMs = Math.max(10, config.retryBaseDelayMs ?? 200);
   const requestTimeoutMs = Math.max(500, config.requestTimeoutMs ?? 10_000);
+  const exitFlushTimeoutMs = Math.max(0, config.exitFlushTimeoutMs ?? 5000);
   const fetchImpl = config.fetch ?? globalThis.fetch;
 
   const queue: WireTracePayload[] = [];
   let droppedTotal = 0;
   let deliveryFailures = 0;
-  let inFlightCount = 0;
-  let retryBatch: { traces: WireTracePayload[]; key: string } | null = null;
+  let inFlight: TraceBatch | null = null;
+  let retryBatch: TraceBatch | null = null;
+  /** Set while the process ends: no request or wait may go past it. */
+  let exitDeadline: number | null = null;
+  let endWait: AbortController | null = null;
+  const spool = config.spoolDir
+    ? createTraceSpool(config.spoolDir, `${baseUrl}|${apiKey}`, generateUuid)
+    : null;
+  if (config.spoolDir && !spool) {
+    console.warn("[@spanrail/sdk] spoolDir needs Node.js 22.3 or later; unsent traces are not saved here.");
+  }
+  /** Batches an earlier run could not send. They keep their keys, so the server drops repeats. */
+  const restored: TraceBatch[] = spool?.load() ?? [];
   const runTrackers = new WeakMap<TraceHandle, ReturnType<typeof createInlineLoopTracker>>();
   let timer: ReturnType<typeof setInterval> | null = null;
   let closed = false;
   let activeFlushPromise: Promise<FlushResult> | null = null;
+
+  const exitClient: PendingClient = {
+    async flushForExit() {
+      exitDeadline = Date.now() + exitFlushTimeoutMs;
+      endWait?.abort();
+      let timeout: ReturnType<typeof setTimeout> | undefined;
+      const limit = new Promise<void>((resolve) => {
+        timeout = setTimeout(resolve, exitFlushTimeoutMs);
+      });
+      // The limit stays in place until the last request gave up, also when this wait ends first.
+      const sent = flush().then(() => undefined, () => undefined).finally(() => {
+        exitDeadline = null;
+      });
+      await Promise.race([sent, limit]);
+      clearTimeout(timeout);
+    },
+    onExit() {
+      const unsent: TraceBatch[] = [];
+      // A batch from an earlier run still has its file.
+      for (const batch of [inFlight, retryBatch]) if (batch && !batch.settled) unsent.push(batch);
+      while (queue.length > 0) unsent.push(takeBatch());
+      const count = unsent.reduce((sum, batch) => sum + batch.traces.length, 0);
+      if (count === 0) return;
+      try {
+        if (spool) {
+          spool.save(unsent);
+          return;
+        }
+      } catch {
+        // Reported below.
+      }
+      console.warn(
+        `[@spanrail/sdk] the process ended with ${count} unsent trace(s). Call shutdown() first, or set spoolDir.`
+      );
+    },
+  };
+
+  function hasPending(): boolean {
+    return queue.length > 0 || retryBatch !== null || inFlight !== null || restored.length > 0;
+  }
+
+  /** Lets the process exit wait for this client only while it holds something. */
+  function updateExitWatch(): void {
+    if (config.flushOnExit === false) return;
+    if (hasPending()) watchPendingClient(exitClient);
+    else unwatchPendingClient(exitClient);
+  }
+
+  function takeBatch(): TraceBatch {
+    const traces: WireTracePayload[] = [];
+    let bytes = 32;
+    while (traces.length < batchSize) {
+      const next = queue[0];
+      if (!next) break;
+      const itemBytes = utf8ByteLength(JSON.stringify(next));
+      if (traces.length > 0 && bytes + itemBytes > MAX_BATCH_BYTES) break;
+      queue.shift();
+      traces.push(next);
+      bytes += itemBytes;
+    }
+    return { key: `sr_batch_${generateUuid()}`, traces };
+  }
+
+  function timeLeftMs(): number {
+    return exitDeadline === null ? Infinity : Math.max(0, exitDeadline - Date.now());
+  }
+
+  function requestSignal(signal?: AbortSignal): AbortSignal | undefined {
+    if (typeof AbortSignal === "undefined" || typeof AbortSignal.timeout !== "function") return signal;
+    const timeout = AbortSignal.timeout(Math.max(1, Math.min(requestTimeoutMs, timeLeftMs())));
+    return signal && typeof AbortSignal.any === "function" ? AbortSignal.any([signal, timeout]) : timeout;
+  }
+
+  function getRetryDelayMs(attempt: number, retryAfterMs: number | null): number {
+    if (retryAfterMs !== null) return retryAfterMs;
+    const backoff = retryBaseDelayMs * Math.pow(2, attempt);
+    return backoff + Math.floor(Math.random() * Math.max(10, Math.round(backoff * 0.25)));
+  }
 
   function buildAuthHeaders(extra?: Record<string, string>): Record<string, string> {
     return {
@@ -175,16 +259,11 @@ export function createSpanrail(config: SpanrailConfig): SpanrailClient {
       let retryAfterMs: number | null = null;
 
       try {
-        const signal =
-          typeof AbortSignal !== "undefined" && typeof AbortSignal.timeout === "function"
-            ? AbortSignal.timeout(requestTimeoutMs)
-            : undefined;
-
         const response = await fetchImpl(`${baseUrl}/api/v1/traces`, {
           method: "POST",
           headers,
           body,
-          signal,
+          signal: requestSignal(),
         });
 
         lastStatus = response.status;
@@ -206,7 +285,7 @@ export function createSpanrail(config: SpanrailConfig): SpanrailClient {
         const errText = await response.text().catch(() => "");
         lastError = `HTTP ${response.status}${errText ? `: ${errText.slice(0, 200)}` : ""}`;
 
-        if (!isRetryableStatus(response.status) || attempt === maxRetries) {
+        if (!isRetryableStatus(response.status) || attempt === maxRetries || timeLeftMs() === 0) {
           return {
             sent: 0,
             failed: batch.length,
@@ -219,7 +298,7 @@ export function createSpanrail(config: SpanrailConfig): SpanrailClient {
         }
       } catch (err) {
         lastError = err instanceof Error ? err.message : String(err);
-        if (attempt === maxRetries) {
+        if (attempt === maxRetries || timeLeftMs() === 0) {
           return {
             sent: 0,
             failed: batch.length,
@@ -232,9 +311,10 @@ export function createSpanrail(config: SpanrailConfig): SpanrailClient {
         }
       }
 
-      const backoff = retryBaseDelayMs * Math.pow(2, attempt);
-      const jitter = Math.floor(Math.random() * Math.max(10, Math.round(backoff * 0.25)));
-      await sleep(retryAfterMs !== null ? retryAfterMs : backoff + jitter);
+      // A process that starts to end cuts this wait short.
+      endWait = new AbortController();
+      await sleepUnlessAborted(Math.min(getRetryDelayMs(attempt, retryAfterMs), timeLeftMs()), endWait.signal);
+      endWait = null;
     }
 
     return {
@@ -249,7 +329,7 @@ export function createSpanrail(config: SpanrailConfig): SpanrailClient {
   }
 
   async function drainQueue(): Promise<FlushResult> {
-    if (queue.length === 0 && !retryBatch) {
+    if (!hasPending()) {
       return { sent: 0, failed: 0, dropped: droppedTotal, attempts: 0, idempotencyKey: null };
     }
 
@@ -261,27 +341,12 @@ export function createSpanrail(config: SpanrailConfig): SpanrailClient {
       idempotencyKey: null,
     };
 
-    while (queue.length > 0 || retryBatch) {
-      const batch: WireTracePayload[] = retryBatch?.traces ?? [];
-      const batchKey = retryBatch?.key ?? `sr_batch_${generateUuid()}`;
-      let batchBytes = 32;
-
-      while (!retryBatch && queue.length > 0 && batch.length < batchSize) {
-        const nextItem = queue[0];
-        if (!nextItem) break;
-        const itemBytes = utf8ByteLength(JSON.stringify(nextItem));
-        if (batch.length > 0 && batchBytes + itemBytes > MAX_BATCH_BYTES) {
-          break;
-        }
-        queue.shift();
-        batch.push(nextItem);
-        batchBytes += itemBytes;
-      }
-
-      inFlightCount = batch.length;
+    while (hasPending()) {
+      const current: TraceBatch = retryBatch ?? restored.shift() ?? takeBatch();
+      inFlight = current;
       retryBatch = null;
-      const res = await sendBatch(batch, batchKey);
-      inFlightCount = 0;
+      const res = await sendBatch(current.traces, current.key);
+      inFlight = null;
       totalResult.sent += res.sent;
       totalResult.failed += res.failed;
       totalResult.attempts += res.attempts;
@@ -291,14 +356,16 @@ export function createSpanrail(config: SpanrailConfig): SpanrailClient {
         totalResult.error = res.error;
         deliveryFailures += res.failed;
         if (res.status === undefined || isRetryableStatus(res.status)) {
-          retryBatch = { traces: batch, key: batchKey };
+          retryBatch = current;
         } else {
           droppedTotal += res.failed;
+          current.settled?.();
         }
         try { config.onDeliveryError?.(res); } catch { /* Telemetry callbacks cannot interrupt delivery. */ }
         if (!config.onDeliveryError && typeof console !== "undefined") console.warn("[@spanrail/sdk] telemetry delivery failed", { status: res.status, failed: res.failed, retained: Boolean(retryBatch) });
         break;
       }
+      current.settled?.();
     }
 
     totalResult.dropped = droppedTotal;
@@ -312,6 +379,7 @@ export function createSpanrail(config: SpanrailConfig): SpanrailClient {
     }
     const promise = drainQueue().finally(() => {
       activeFlushPromise = null;
+      updateExitWatch();
     });
     activeFlushPromise = promise;
     return promise;
@@ -323,21 +391,23 @@ export function createSpanrail(config: SpanrailConfig): SpanrailClient {
 
   if (flushIntervalMs > 0 && typeof setInterval === "function") {
     timer = setInterval(() => {
-      if ((queue.length > 0 || retryBatch) && !activeFlushPromise) {
+      if (hasPending() && !activeFlushPromise) {
         void flush();
       }
     }, flushIntervalMs);
     tryUnrefTimer(timer);
   }
+  updateExitWatch();
 
   function enqueue(trace: WireTracePayload): void {
     if (closed) { droppedTotal += 1; return; }
-    if (queue.length + inFlightCount + (retryBatch?.traces.length ?? 0) >= maxQueueSize) {
+    if (queue.length + (inFlight?.traces.length ?? 0) + (retryBatch?.traces.length ?? 0) >= maxQueueSize) {
       if (!queue.length) { droppedTotal += 1; return; }
       queue.shift();
       droppedTotal += 1;
     }
     queue.push(trace);
+    updateExitWatch();
     if (queue.length >= batchSize && !activeFlushPromise) {
       void flush();
     }
@@ -590,60 +660,95 @@ export function createSpanrail(config: SpanrailConfig): SpanrailClient {
   }
 
   async function requestApproval(input: RequestApprovalInput) {
-    const response = await fetchImpl(`${baseUrl}/api/v1/hitl/checkpoints`, {
-      method: "POST",
-      headers: buildAuthHeaders(),
-      body: JSON.stringify({
-        ...input,
-        agentName: input.agentName ?? service,
-      }),
-    });
-    if (!response.ok) {
-      const txt = await response.text().catch(() => "");
-      throw new Error(`Spanrail requestApproval failed (HTTP ${response.status}): ${txt.slice(0, 200)}`);
+    const { idempotencyKey, ...fields } = input;
+    const body = JSON.stringify({ ...fields, agentName: input.agentName ?? service });
+    // One key for every try: the server answers a repeat with the first request.
+    const headers = buildAuthHeaders({ "Idempotency-Key": idempotencyKey ?? `sr_approval_${generateUuid()}` });
+
+    for (let attempt = 0; ; attempt += 1) {
+      try {
+        const response = await fetchImpl(`${baseUrl}/api/v1/hitl/checkpoints`, {
+          method: "POST",
+          headers,
+          body,
+          signal: requestSignal(),
+        });
+        if (response.ok) {
+          return (await response.json()) as {
+            checkpointId: string;
+            traceId: string;
+            state: string;
+            pollUrl: string;
+            deduplicated?: boolean;
+          };
+        }
+        const text = await response.text().catch(() => "");
+        throw new SpanrailHttpError(
+          `Spanrail requestApproval failed (HTTP ${response.status}): ${text.slice(0, 200)}`,
+          response.status,
+          parseRetryAfterMs(response.headers.get("retry-after"))
+        );
+      } catch (error) {
+        if (attempt >= maxRetries || !isRetryableError(error)) throw error;
+        const askedToWaitMs = error instanceof SpanrailHttpError ? error.retryAfterMs : null;
+        await sleepUnlessAborted(getRetryDelayMs(attempt, askedToWaitMs));
+      }
     }
-    return (await response.json()) as {
-      checkpointId: string;
-      traceId: string;
-      state: string;
-      pollUrl: string;
-    };
   }
 
-  async function getApproval(checkpointId: string): Promise<ApprovalCheckpointStatus> {
+  async function getApproval(checkpointId: string, signal?: AbortSignal): Promise<ApprovalCheckpointStatus> {
     const response = await fetchImpl(
       `${baseUrl}/api/v1/hitl/checkpoints/${encodeURIComponent(checkpointId)}`,
       {
         method: "GET",
         headers: buildAuthHeaders(),
+        signal: requestSignal(signal),
       }
     );
     if (!response.ok) {
-      throw new Error(`Spanrail getApproval failed (HTTP ${response.status})`);
+      throw new SpanrailHttpError(
+        `Spanrail getApproval failed (HTTP ${response.status})`,
+        response.status,
+        parseRetryAfterMs(response.headers.get("retry-after"))
+      );
     }
     return (await response.json()) as ApprovalCheckpointStatus;
   }
 
   async function awaitApproval(
     checkpointId: string,
-    options?: { pollIntervalMs?: number; timeoutMs?: number; signal?: AbortSignal }
+    options?: AwaitApprovalOptions
   ): Promise<ApprovalCheckpointStatus> {
-    const pollIntervalMs = Math.max(250, options?.pollIntervalMs ?? 1500);
-    const timeoutMs = Math.max(1000, options?.timeoutMs ?? 5 * 60_000);
-    const deadline = Date.now() + timeoutMs;
+    const signal = options?.signal;
+    let waitMs = Math.max(250, options?.pollIntervalMs ?? 1500);
+    const maxWaitMs = Math.max(waitMs, options?.maxPollIntervalMs ?? 30_000);
+    const deadline = Date.now() + Math.max(1000, options?.timeoutMs ?? 5 * 60_000);
+    let lastError: unknown;
 
-    while (Date.now() < deadline) {
-      if (options?.signal?.aborted) {
-        throw new Error("awaitApproval aborted by caller signal.");
+    for (;;) {
+      if (signal?.aborted) throw new Error("awaitApproval aborted by caller signal.");
+      let askedToWaitMs = 0;
+      try {
+        const status = await getApproval(checkpointId, signal);
+        if (status.state !== "PENDING_APPROVAL") return status;
+        lastError = undefined;
+      } catch (error) {
+        if (signal?.aborted) throw new Error("awaitApproval aborted by caller signal.");
+        // A busy or restarting server says nothing about the decision, so keep waiting for it.
+        if (!isRetryableError(error)) throw error;
+        lastError = error;
+        if (error instanceof SpanrailHttpError) askedToWaitMs = error.retryAfterMs ?? 0;
       }
-      const status = await getApproval(checkpointId);
-      if (status.state !== "PENDING_APPROVAL") {
-        return status;
+      const leftMs = deadline - Date.now();
+      if (leftMs <= 0) {
+        throw new Error(
+          `Timed out waiting for approval on checkpoint ${checkpointId}.`,
+          lastError === undefined ? undefined : { cause: lastError }
+        );
       }
-      await sleep(pollIntervalMs);
+      await sleepUnlessAborted(Math.min(Math.max(waitMs, askedToWaitMs), leftMs), signal);
+      waitMs = Math.min(maxWaitMs, waitMs * 1.5);
     }
-
-    throw new Error(`Timed out waiting for approval on checkpoint ${checkpointId}.`);
   }
 
   async function shutdown(): Promise<FlushResult> {
@@ -662,13 +767,16 @@ export function createSpanrail(config: SpanrailConfig): SpanrailClient {
     flush,
     flushWaitUntil,
     shutdown,
-    pendingCount: () => queue.length + (retryBatch?.traces.length ?? 0),
+    pendingCount: () =>
+      queue.length +
+      (retryBatch?.traces.length ?? 0) +
+      restored.reduce((sum, batch) => sum + batch.traces.length, 0),
     droppedCount: () => droppedTotal,
     deliveryFailureCount: () => deliveryFailures,
     guardTool,
     createGuardrailMiddleware,
     requestApproval,
-    getApproval,
+    getApproval: (checkpointId) => getApproval(checkpointId),
     awaitApproval,
   };
 }

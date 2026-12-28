@@ -1,6 +1,6 @@
 {
     "name": "@spanrail/sdk",
-    "version": "0.2.0",
+    "version": "0.3.0",
     "description": "Zero-dependency TypeScript ingestion SDK for Spanrail Cloud AI agent observability and HITL governance.",
     "author": "Sparsh Parwani",
     "license": "MIT",
@@ -28,6 +28,7 @@
         "test": "vitest run --passWithNoTests"
     },
     "devDependencies": {
+        "@types/node": "^22.15.0",
         "tsup": "9.0.0",
         "typescript": "^5.8.0",
         "vitest": "4.1.12"

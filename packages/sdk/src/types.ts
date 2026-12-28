@@ -23,6 +23,18 @@ export interface SpanrailConfig {
   headers?: Record<string, string>;
   fetch?: typeof globalThis.fetch;
   onDeliveryError?: (result: FlushResult) => void;
+  /**
+   * Send what is left when the Node.js process ends by itself, by SIGTERM or by SIGINT. On by
+   * default. It cannot help when the process is killed at once.
+   */
+  flushOnExit?: boolean;
+  /** The longest the process waits for that. Default 5000. */
+  exitFlushTimeoutMs?: number;
+  /**
+   * A private folder for traces that could not be sent before the process ended. The next client
+   * with the same address and key sends them. The files hold trace content.
+   */
+  spoolDir?: string;
 }
 
 export interface StartTraceOptions {
@@ -123,6 +135,20 @@ export interface RequestApprovalInput {
   callbackUrl?: string;
   callbackSecret?: string;
   ttlSeconds?: number;
+  /**
+   * Names this request. The same key returns the same request instead of a second one. Pass your
+   * own when a restarted worker may ask again; otherwise each call gets a new one.
+   */
+  idempotencyKey?: string;
+}
+
+export interface AwaitApprovalOptions {
+  /** The first wait between two questions. Each wait is half as long again as the one before. */
+  pollIntervalMs?: number;
+  /** The longest wait between two questions. Default 30000. */
+  maxPollIntervalMs?: number;
+  timeoutMs?: number;
+  signal?: AbortSignal;
 }
 
 export interface ApprovalCheckpointStatus {
@@ -191,11 +217,13 @@ export interface SpanrailClient {
     traceId: string;
     state: string;
     pollUrl: string;
+    /** True when this key had already made the request. */
+    deduplicated?: boolean;
   }>;
   getApproval(checkpointId: string): Promise<ApprovalCheckpointStatus>;
   awaitApproval(
     checkpointId: string,
-    options?: { pollIntervalMs?: number; timeoutMs?: number; signal?: AbortSignal }
+    options?: AwaitApprovalOptions
   ): Promise<ApprovalCheckpointStatus>;
 }
 

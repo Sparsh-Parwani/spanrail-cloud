@@ -1,4 +1,4 @@
-export const SDK_VERSION = "0.2.0";
+export const SDK_VERSION = "0.3.0";
 export { createAISDKLifecycleObserver, createAISDKObserver, createSpanrail } from "./client";
 export {
   createInlineLoopTracker,
@@ -9,6 +9,7 @@ export {
   SpanrailLoopAbortError,
   SpanrailSpendCapError,
 } from "./guardrails";
+export { SpanrailHttpError } from "./http";
 export {
   verifyHitlWebhookSignature,
   type VerifyHitlWebhookInput,
@@ -18,6 +19,7 @@ export type {
   AISDKLifecycleHooks,
   AISDKStepLike,
   ApprovalCheckpointStatus,
+  AwaitApprovalOptions,
   EndTraceOptions,
   FlushResult,
   InlineGuardrailOptions,
