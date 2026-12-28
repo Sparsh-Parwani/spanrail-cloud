@@ -323,7 +323,14 @@ function HitlDecisionPane({
             >
               {formatConfidence(confidenceBps)}
             </p>
-            <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-subtle)]" aria-hidden="true">
+            <div
+              className={
+                confidenceBps === null
+                  ? "invisible mt-2 h-1.5 w-full"
+                  : "mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-subtle)]"
+              }
+              aria-hidden="true"
+            >
               {confidenceBps === null ? null : (
                 <div
                   className={

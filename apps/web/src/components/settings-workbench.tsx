@@ -234,7 +234,7 @@ export function SettingsWorkbench({ initialData }: { initialData: SettingsInitia
                 {
                   key: "semanticCacheEnabled",
                   title: "Exact prompt cache gate",
-                  desc: "Short-circuits repeated LLM planning calls via tenant-scoped semantic_cache_entries while preserving HITL spend/confidence gates.",
+                  desc: "Answers an identical prompt from the cache. The demo agent still checks its spend and confidence limits.",
                   checked: policy.semanticCacheEnabled,
                 },
               ] as const

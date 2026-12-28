@@ -37,7 +37,7 @@ test("an SDK request goes from edit to the worker's result", async ({ page }) =>
   await expect(pane.getByText("$450.00", { exact: true })).toBeVisible();
   await expect(pane.getByText("Edited, was $1,420.00")).toBeVisible();
   await pane.getByRole("button", { name: /Approve edit/ }).click();
-  await page.getByRole("tab", { name: /History/ }).click();
+  await page.getByRole("button", { name: /^History/ }).click();
   await page.getByRole("button", { name: /e2e_refund/ }).first().click();
   await expect(pane.getByText("Edited · worker pending").first()).toBeVisible();
   await expect(pane.getByText("$450.00", { exact: true })).toBeVisible();
@@ -65,7 +65,7 @@ test("the worker's result reads well on a phone", async ({ page }) => {
   await expect.poll(async () => ((await (await page.request.get(`/api/v1/hitl/checkpoints/${checkpointId}`)).json()) as { state: string }).state).toBe("APPROVED");
   await report(page, checkpointId, "ok");
   await page.goto("/hitl");
-  await page.getByRole("tab", { name: /History/ }).click();
+  await page.getByRole("button", { name: /^History/ }).click();
   await page.getByRole("button", { name: /e2e_phone/ }).first().click();
   await expect(sheet.getByText("Approved · worker succeeded").first()).toBeVisible();
   await fitsWidth(page);
