@@ -1,62 +1,64 @@
 # Spanrail Cloud — PostgreSQL Query Plan Verification
 
-Captured verbatim via `pnpm --filter web db:explain -- --write` on 2026-12-11T10:12:08.291Z.
+Captured verbatim via `pnpm --filter web db:explain -- --write` on 2026-12-28T20:20:08.898Z.
 
-- Server: `PostgreSQL 18.7 (1a43115) on aarch64-unknown-linux-gnu, compiled by gcc (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0, 64-bit`
+- Server: `PostgreSQL 18.7 (70668ff2) on aarch64-unknown-linux-gnu, compiled by gcc (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0, 64-bit`
+- Database: the isolated test database, never production. Plans 1, 2, 3 and 5 use its seeded traces.
+- Plans 4a, 4b, 6 and 7 use 10,000 generated requests, mixed over 21 workspaces, inside a transaction that is rolled back.
 
 ## 1. Sandbox 10,000-Row Pushed-Down Hybrid CTE Keyset Fetch (LIMIT 101, Zero Seq Scan)
 
 - Target index: `idx_traces_fixture_keyset + idx_traces_sandbox_keyset + pk_sandbox_trace_overrides`
 
 ```text
-Sort  (cost=48.97..49.22 rows=101 width=63) (actual time=2.951..2.960 rows=101.00 loops=1)
+Sort  (cost=50.42..50.68 rows=101 width=63) (actual time=0.196..0.203 rows=101.00 loops=1)
   Sort Key: "*SELECT* 1".started_at DESC NULLS LAST, "*SELECT* 1".id DESC NULLS LAST
   Sort Method: quicksort  Memory: 33kB
-  Buffers: shared hit=4 read=7
-  ->  Hash Left Join  (cost=18.50..45.60 rows=101 width=63) (actual time=2.795..2.926 rows=101.00 loops=1)
+  Buffers: shared hit=11
+  ->  Hash Left Join  (cost=18.51..47.06 rows=101 width=63) (actual time=0.066..0.172 rows=101.00 loops=1)
         Hash Cond: ("*SELECT* 1".id = o.trace_id)
         Join Filter: "*SELECT* 1".is_fixture_base
-        Buffers: shared hit=4 read=7
-        ->  Limit  (cost=4.76..30.59 rows=101 width=96) (actual time=2.780..2.895 rows=101.00 loops=1)
-              Buffers: shared hit=2 read=7
-              ->  Result  (cost=4.76..30.84 rows=102 width=96) (actual time=2.779..2.887 rows=101.00 loops=1)
-                    Buffers: shared hit=2 read=7
-                    ->  Merge Append  (cost=4.76..29.82 rows=102 width=64) (actual time=2.778..2.875 rows=101.00 loops=1)
+        Buffers: shared hit=11
+        ->  Limit  (cost=4.76..32.04 rows=101 width=96) (actual time=0.049..0.141 rows=101.00 loops=1)
+              Buffers: shared hit=9
+              ->  Result  (cost=4.76..32.31 rows=102 width=96) (actual time=0.048..0.132 rows=101.00 loops=1)
+                    Buffers: shared hit=9
+                    ->  Merge Append  (cost=4.76..31.29 rows=102 width=64) (actual time=0.048..0.121 rows=101.00 loops=1)
                           Sort Key: "*SELECT* 1".started_at DESC NULLS LAST, "*SELECT* 1".id DESC NULLS LAST
-                          Buffers: shared hit=2 read=7
-                          ->  Subquery Scan on "*SELECT* 1"  (cost=0.27..8.29 rows=1 width=64) (actual time=1.399..1.399 rows=0.00 loops=1)
-                                Buffers: shared read=2
-                                ->  Limit  (cost=0.27..8.28 rows=1 width=96) (actual time=1.398..1.399 rows=0.00 loops=1)
-                                      Buffers: shared read=2
-                                      ->  Index Scan using idx_traces_sandbox_keyset on traces t_1  (cost=0.27..8.28 rows=1 width=96) (actual time=1.398..1.398 rows=0.00 loops=1)
+                          Buffers: shared hit=9
+                          ->  Subquery Scan on "*SELECT* 1"  (cost=0.27..8.30 rows=1 width=64) (actual time=0.007..0.007 rows=0.00 loops=1)
+                                Buffers: shared hit=2
+                                ->  Limit  (cost=0.27..8.29 rows=1 width=96) (actual time=0.007..0.007 rows=0.00 loops=1)
+                                      Buffers: shared hit=2
+                                      ->  Index Scan using idx_traces_sandbox_keyset on traces t_1  (cost=0.27..8.29 rows=1 width=96) (actual time=0.006..0.006 rows=0.00 loops=1)
                                             Index Cond: (sandbox_id = '00000000-0000-4000-8000-000000000001'::uuid)
                                             Index Searches: 1
-                                            Buffers: shared read=2
-                          ->  Subquery Scan on "*SELECT* 2"  (cost=4.48..20.50 rows=101 width=64) (actual time=1.377..1.466 rows=101.00 loops=1)
-                                Buffers: shared hit=2 read=5
-                                ->  Limit  (cost=4.48..19.49 rows=101 width=96) (actual time=1.376..1.455 rows=101.00 loops=1)
-                                      Buffers: shared hit=2 read=5
-                                      ->  Nested Loop Anti Join  (cost=4.48..1489.82 rows=9997 width=96) (actual time=1.374..1.446 rows=101.00 loops=1)
+                                            Buffers: shared hit=2
+                          ->  Subquery Scan on "*SELECT* 2"  (cost=4.48..21.97 rows=101 width=64) (actual time=0.040..0.106 rows=101.00 loops=1)
+                                Buffers: shared hit=7
+                                ->  Limit  (cost=4.48..20.96 rows=101 width=96) (actual time=0.040..0.096 rows=101.00 loops=1)
+                                      Buffers: shared hit=7
+                                      ->  Nested Loop Anti Join  (cost=4.48..1635.03 rows=9997 width=96) (actual time=0.040..0.088 rows=101.00 loops=1)
                                             Join Filter: (o_1.trace_id = t_2.id)
-                                            Buffers: shared hit=2 read=5
-                                            ->  Index Scan using idx_traces_fixture_keyset on traces t_2  (cost=0.29..1026.15 rows=10000 width=64) (actual time=1.341..1.385 rows=101.00 loops=1)
+                                            Buffers: shared hit=7
+                                            ->  Index Scan using idx_traces_fixture_keyset on traces t_2  (cost=0.29..1171.36 rows=10000 width=64) (actual time=0.008..0.030 rows=101.00 loops=1)
                                                   Index Searches: 1
-                                                  Buffers: shared read=5
+                                                  Buffers: shared hit=5
                                             ->  Materialize  (cost=4.20..13.68 rows=3 width=16) (actual time=0.000..0.000 rows=0.00 loops=101)
                                                   Storage: Memory  Maximum Storage: 17kB
                                                   Buffers: shared hit=2
-                                                  ->  Bitmap Heap Scan on sandbox_trace_overrides o_1  (cost=4.20..13.67 rows=3 width=16) (actual time=0.017..0.017 rows=0.00 loops=1)
+                                                  ->  Bitmap Heap Scan on sandbox_trace_overrides o_1  (cost=4.20..13.67 rows=3 width=16) (actual time=0.008..0.008 rows=0.00 loops=1)
                                                         Recheck Cond: (sandbox_id = '00000000-0000-4000-8000-000000000001'::uuid)
                                                         Filter: deleted
                                                         Buffers: shared hit=2
-                                                        ->  Bitmap Index Scan on pk_sandbox_trace_overrides  (cost=0.00..4.20 rows=6 width=0) (actual time=0.005..0.005 rows=0.00 loops=1)
+                                                        ->  Bitmap Index Scan on pk_sandbox_trace_overrides  (cost=0.00..4.20 rows=6 width=0) (actual time=0.001..0.001 rows=0.00 loops=1)
                                                               Index Cond: (sandbox_id = '00000000-0000-4000-8000-000000000001'::uuid)
                                                               Index Searches: 1
                                                               Buffers: shared hit=2
-        ->  Hash  (cost=13.67..13.67 rows=6 width=18) (actual time=0.006..0.007 rows=0.00 loops=1)
+        ->  Hash  (cost=13.67..13.67 rows=6 width=18) (actual time=0.008..0.008 rows=0.00 loops=1)
               Buckets: 1024  Batches: 1  Memory Usage: 8kB
               Buffers: shared hit=2
-              ->  Bitmap Heap Scan on sandbox_trace_overrides o  (cost=4.20..13.67 rows=6 width=18) (actual time=0.006..0.006 rows=0.00 loops=1)
+              ->  Bitmap Heap Scan on sandbox_trace_overrides o  (cost=4.20..13.67 rows=6 width=18) (actual time=0.008..0.008 rows=0.00 loops=1)
                     Recheck Cond: (sandbox_id = '00000000-0000-4000-8000-000000000001'::uuid)
                     Buffers: shared hit=2
                     ->  Bitmap Index Scan on pk_sandbox_trace_overrides  (cost=0.00..4.20 rows=6 width=0) (actual time=0.001..0.001 rows=0.00 loops=1)
@@ -64,9 +66,9 @@ Sort  (cost=48.97..49.22 rows=101 width=63) (actual time=2.951..2.960 rows=101.0
                           Index Searches: 1
                           Buffers: shared hit=2
 Planning:
-  Buffers: shared hit=254 read=15
-Planning Time: 11.147 ms
-Execution Time: 3.018 ms
+  Buffers: shared hit=186
+Planning Time: 0.539 ms
+Execution Time: 0.258 ms
 ```
 
 ## 2. Sandbox Faceted Filter (status = 'blocked' AND service_name = 'refund-agent', LIMIT 101)
@@ -74,39 +76,39 @@ Execution Time: 3.018 ms
 - Target index: `idx_traces_status_svc (status, service_name, started_at DESC NULLS LAST, id DESC NULLS LAST)`
 
 ```text
-Limit  (cost=244.14..244.39 rows=101 width=45) (actual time=2.796..2.810 rows=101.00 loops=1)
-  Buffers: shared hit=86 read=11
-  ->  Sort  (cost=244.14..244.42 rows=113 width=45) (actual time=2.794..2.800 rows=101.00 loops=1)
+Limit  (cost=255.84..256.09 rows=101 width=45) (actual time=0.176..0.188 rows=101.00 loops=1)
+  Buffers: shared hit=100
+  ->  Sort  (cost=255.84..256.12 rows=112 width=45) (actual time=0.175..0.180 rows=101.00 loops=1)
         Sort Key: t.started_at DESC NULLS LAST, t.id DESC NULLS LAST
         Sort Method: quicksort  Memory: 32kB
-        Buffers: shared hit=86 read=11
-        ->  Hash Anti Join  (cost=23.16..240.29 rows=113 width=45) (actual time=2.613..2.776 rows=107.00 loops=1)
+        Buffers: shared hit=100
+        ->  Hash Anti Join  (cost=23.16..252.02 rows=112 width=45) (actual time=0.054..0.157 rows=107.00 loops=1)
               Hash Cond: (t.id = o.trace_id)
-              Buffers: shared hit=86 read=11
-              ->  Bitmap Heap Scan on traces t  (cost=9.45..225.16 rows=113 width=45) (actual time=2.598..2.741 rows=107.00 loops=1)
+              Buffers: shared hit=100
+              ->  Bitmap Heap Scan on traces t  (cost=9.45..236.91 rows=112 width=45) (actual time=0.045..0.127 rows=107.00 loops=1)
                     Recheck Cond: ((status = 'blocked'::text) AND (service_name = 'refund-agent'::text))
                     Filter: is_fixture_base
-                    Heap Blocks: exact=92
-                    Buffers: shared hit=84 read=11
-                    ->  Bitmap Index Scan on idx_traces_status_svc  (cost=0.00..9.43 rows=114 width=0) (actual time=2.574..2.574 rows=107.00 loops=1)
+                    Heap Blocks: exact=95
+                    Buffers: shared hit=98
+                    ->  Bitmap Index Scan on idx_traces_status_svc  (cost=0.00..9.43 rows=114 width=0) (actual time=0.027..0.027 rows=114.00 loops=1)
                           Index Cond: ((status = 'blocked'::text) AND (service_name = 'refund-agent'::text))
                           Index Searches: 1
-                          Buffers: shared read=3
-              ->  Hash  (cost=13.67..13.67 rows=3 width=16) (actual time=0.009..0.010 rows=0.00 loops=1)
+                          Buffers: shared hit=3
+              ->  Hash  (cost=13.67..13.67 rows=3 width=16) (actual time=0.006..0.006 rows=0.00 loops=1)
                     Buckets: 1024  Batches: 1  Memory Usage: 8kB
                     Buffers: shared hit=2
-                    ->  Bitmap Heap Scan on sandbox_trace_overrides o  (cost=4.20..13.67 rows=3 width=16) (actual time=0.008..0.009 rows=0.00 loops=1)
+                    ->  Bitmap Heap Scan on sandbox_trace_overrides o  (cost=4.20..13.67 rows=3 width=16) (actual time=0.006..0.006 rows=0.00 loops=1)
                           Recheck Cond: (sandbox_id = '00000000-0000-4000-8000-000000000001'::uuid)
                           Filter: deleted
                           Buffers: shared hit=2
-                          ->  Bitmap Index Scan on pk_sandbox_trace_overrides  (cost=0.00..4.20 rows=6 width=0) (actual time=0.005..0.005 rows=0.00 loops=1)
+                          ->  Bitmap Index Scan on pk_sandbox_trace_overrides  (cost=0.00..4.20 rows=6 width=0) (actual time=0.002..0.002 rows=0.00 loops=1)
                                 Index Cond: (sandbox_id = '00000000-0000-4000-8000-000000000001'::uuid)
                                 Index Searches: 1
                                 Buffers: shared hit=2
 Planning:
-  Buffers: shared hit=12 read=2 dirtied=1
-Planning Time: 3.071 ms
-Execution Time: 2.862 ms
+  Buffers: shared hit=9
+Planning Time: 0.620 ms
+Execution Time: 0.225 ms
 ```
 
 ## 3. Signed-In Organization Faceted Trace Lookup (LIMIT 101)
@@ -114,34 +116,59 @@ Execution Time: 2.862 ms
 - Target index: `idx_traces_org_status_svc (org_id, status, service_name, started_at DESC NULLS LAST, id DESC NULLS LAST)`
 
 ```text
-Limit  (cost=0.12..8.15 rows=1 width=61) (actual time=0.004..0.004 rows=0.00 loops=1)
-  Buffers: shared hit=2
-  ->  Index Scan using idx_traces_org_status_svc on traces  (cost=0.12..8.15 rows=1 width=61) (actual time=0.003..0.003 rows=0.00 loops=1)
-        Index Cond: ((org_id = 'org_explain_probe'::text) AND (status = 'ok'::text) AND (service_name = 'refund-agent'::text))
-        Index Searches: 1
-        Buffers: shared hit=2
+Limit  (cost=8.16..8.16 rows=1 width=61) (actual time=0.012..0.012 rows=0.00 loops=1)
+  Buffers: shared hit=3
+  ->  Sort  (cost=8.16..8.16 rows=1 width=61) (actual time=0.011..0.011 rows=0.00 loops=1)
+        Sort Key: started_at DESC NULLS LAST, id DESC NULLS LAST
+        Sort Method: quicksort  Memory: 25kB
+        Buffers: shared hit=3
+        ->  Index Scan using idx_traces_org_cost_desc on traces  (cost=0.12..8.15 rows=1 width=61) (actual time=0.007..0.007 rows=0.00 loops=1)
+              Index Cond: (org_id = 'org_explain_probe'::text)
+              Filter: ((status = 'ok'::text) AND (service_name = 'refund-agent'::text))
+              Index Searches: 1
+              Buffers: shared hit=3
 Planning:
-  Buffers: shared hit=9
+  Buffers: shared hit=4
 Planning Time: 0.171 ms
-Execution Time: 0.023 ms
+Execution Time: 0.033 ms
 ```
 
-## 4. Actual SSE HITL Delta Poll (getHitlCheckpointsDelta: seq > $1 OR updated_at > $2)
+## 4a. Live Queue Poll, Up To Date (getHitlCheckpointsDelta: change_seq > $1, 10 new rows)
 
-- Target index: `idx_hitl_sandbox_updated_seq (sandbox_id, updated_at DESC NULLS LAST, seq DESC NULLS LAST)`
+- Target index: `hitl_checkpoints_change_seq_unique (change_seq): near the end, reading a few rows of other workspaces is cheapest`
 
 ```text
-Limit  (cost=0.27..7.78 rows=1 width=73) (actual time=1.138..1.139 rows=0.00 loops=1)
-  Buffers: shared read=2
-  ->  Index Scan using idx_hitl_sandbox_updated_seq on hitl_checkpoints  (cost=0.27..7.78 rows=1 width=73) (actual time=1.136..1.137 rows=0.00 loops=1)
-        Index Cond: (sandbox_id = '00000000-0000-4000-8000-000000000001'::uuid)
-        Filter: ((seq > 0) OR (updated_at > '2026-12-11 10:11:06.612+00'::timestamp with time zone))
+Limit  (cost=0.29..34.55 rows=10 width=867) (actual time=0.017..0.052 rows=10.00 loops=1)
+  Buffers: shared hit=8
+  ->  Index Scan using hitl_checkpoints_change_seq_unique on hitl_checkpoints  (cost=0.29..34.55 rows=10 width=867) (actual time=0.017..0.050 rows=10.00 loops=1)
+        Index Cond: (change_seq > '122400'::bigint)
+        Filter: (org_id = 'org_explain_probe'::text)
+        Rows Removed by Filter: 204
         Index Searches: 1
-        Buffers: shared read=2
+        Buffers: shared hit=8
 Planning:
-  Buffers: shared hit=51 read=11
-Planning Time: 8.002 ms
-Execution Time: 1.168 ms
+  Buffers: shared hit=100
+Planning Time: 0.230 ms
+Execution Time: 0.072 ms
+```
+
+## 4b. Live Queue Poll, From The Start (getHitlCheckpointsDelta: change_seq > 0)
+
+- Target index: `idx_hitl_org_change (org_id, change_seq); at this size Postgres prefers hitl_checkpoints_change_seq_unique and skips the rows of other workspaces`
+
+```text
+Limit  (cost=0.29..151.55 rows=50 width=867) (actual time=1.416..1.586 rows=50.00 loops=1)
+  Buffers: shared hit=381
+  ->  Index Scan using hitl_checkpoints_change_seq_unique on hitl_checkpoints  (cost=0.29..1440.36 rows=476 width=867) (actual time=1.415..1.581 rows=50.00 loops=1)
+        Index Cond: (change_seq > 0)
+        Filter: (org_id = 'org_explain_probe'::text)
+        Rows Removed by Filter: 1153
+        Index Searches: 1
+        Buffers: shared hit=381
+Planning:
+  Buffers: shared hit=9
+Planning Time: 0.173 ms
+Execution Time: 1.612 ms
 ```
 
 ## 5. Trigram Substring Search (ILIKE '%tr_fx_0099%', LIMIT 101)
@@ -149,34 +176,81 @@ Execution Time: 1.168 ms
 - Target index: `idx_traces_svc_trgm / idx_traces_ext_trgm / idx_traces_model_trgm (pg_trgm GIN)`
 
 ```text
-Limit  (cost=283.73..283.99 rows=101 width=63) (actual time=6.607..6.621 rows=100.00 loops=1)
-  Buffers: shared hit=14 read=11
-  ->  Sort  (cost=283.73..283.99 rows=101 width=63) (actual time=6.606..6.612 rows=100.00 loops=1)
+Limit  (cost=296.16..296.41 rows=101 width=63) (actual time=0.143..0.155 rows=100.00 loops=1)
+  Buffers: shared hit=25
+  ->  Sort  (cost=296.16..296.41 rows=101 width=63) (actual time=0.142..0.147 rows=100.00 loops=1)
         Sort Key: started_at DESC NULLS LAST, id DESC NULLS LAST
         Sort Method: quicksort  Memory: 38kB
-        Buffers: shared hit=14 read=11
-        ->  Bitmap Heap Scan on traces  (cost=77.59..280.37 rows=101 width=63) (actual time=6.543..6.586 rows=100.00 loops=1)
+        Buffers: shared hit=25
+        ->  Bitmap Heap Scan on traces  (cost=77.59..292.79 rows=101 width=63) (actual time=0.085..0.124 rows=100.00 loops=1)
               Recheck Cond: ((external_trace_id ~~* '%tr_fx_0099%'::text) OR (service_name ~~* '%tr_fx_0099%'::text) OR (model ~~* '%tr_fx_0099%'::text))
               Rows Removed by Index Recheck: 12
               Filter: is_fixture_base
               Heap Blocks: exact=6
-              Buffers: shared hit=14 read=11
-              ->  BitmapOr  (cost=77.59..77.59 rows=101 width=0) (actual time=6.518..6.519 rows=0.00 loops=1)
-                    Buffers: shared hit=8 read=11
-                    ->  Bitmap Index Scan on idx_traces_ext_trgm  (cost=0.00..30.50 rows=101 width=0) (actual time=2.917..2.917 rows=112.00 loops=1)
+              Buffers: shared hit=25
+              ->  BitmapOr  (cost=77.59..77.59 rows=103 width=0) (actual time=0.071..0.071 rows=0.00 loops=1)
+                    Buffers: shared hit=19
+                    ->  Bitmap Index Scan on idx_traces_ext_trgm  (cost=0.00..30.50 rows=103 width=0) (actual time=0.043..0.043 rows=112.00 loops=1)
                           Index Cond: (external_trace_id ~~* '%tr_fx_0099%'::text)
                           Index Searches: 1
-                          Buffers: shared hit=2 read=5
-                    ->  Bitmap Index Scan on idx_traces_svc_trgm  (cost=0.00..21.32 rows=1 width=0) (actual time=1.853..1.853 rows=0.00 loops=1)
+                          Buffers: shared hit=7
+                    ->  Bitmap Index Scan on idx_traces_svc_trgm  (cost=0.00..21.32 rows=1 width=0) (actual time=0.013..0.013 rows=0.00 loops=1)
                           Index Cond: (service_name ~~* '%tr_fx_0099%'::text)
                           Index Searches: 1
-                          Buffers: shared hit=3 read=3
-                    ->  Bitmap Index Scan on idx_traces_model_trgm  (cost=0.00..25.70 rows=1 width=0) (actual time=1.745..1.745 rows=0.00 loops=1)
+                          Buffers: shared hit=6
+                    ->  Bitmap Index Scan on idx_traces_model_trgm  (cost=0.00..25.70 rows=1 width=0) (actual time=0.014..0.014 rows=0.00 loops=1)
                           Index Cond: (model ~~* '%tr_fx_0099%'::text)
                           Index Searches: 1
-                          Buffers: shared hit=3 read=3
+                          Buffers: shared hit=6
 Planning:
-  Buffers: shared hit=14 read=2
-Planning Time: 1.783 ms
-Execution Time: 8.096 ms
+  Buffers: shared hit=11
+Planning Time: 0.198 ms
+Execution Time: 0.229 ms
+```
+
+## 6. Overdue Requests In Every Workspace (expireOverdueEverywhere)
+
+- Target index: `idx_hitl_overdue (expires_at) WHERE state = 'PENDING_APPROVAL' AND expires_at IS NOT NULL`
+
+```text
+Limit  (cost=103.59..103.81 rows=29 width=36) (actual time=0.120..0.127 rows=13.00 loops=1)
+  Buffers: shared hit=91
+  ->  Unique  (cost=103.59..103.81 rows=29 width=36) (actual time=0.119..0.125 rows=13.00 loops=1)
+        Buffers: shared hit=91
+        ->  Sort  (cost=103.59..103.66 rows=29 width=36) (actual time=0.119..0.120 rows=30.00 loops=1)
+              Sort Key: org_id, sandbox_id
+              Sort Method: quicksort  Memory: 26kB
+              Buffers: shared hit=91
+              ->  Bitmap Heap Scan on hitl_checkpoints  (cost=4.37..102.89 rows=29 width=36) (actual time=0.075..0.104 rows=30.00 loops=1)
+                    Recheck Cond: ((expires_at <= statement_timestamp()) AND (state = 'PENDING_APPROVAL'::text))
+                    Heap Blocks: exact=90
+                    Buffers: shared hit=91
+                    ->  Bitmap Index Scan on idx_hitl_overdue  (cost=0.00..4.37 rows=29 width=0) (actual time=0.007..0.007 rows=90.00 loops=1)
+                          Index Cond: (expires_at <= statement_timestamp())
+                          Index Searches: 1
+                          Buffers: shared hit=1
+Planning:
+  Buffers: shared hit=4
+Planning Time: 0.151 ms
+Execution Time: 0.150 ms
+```
+
+## 7. Messages That Are Due (sendDueMessages)
+
+- Target index: `idx_hitl_delivery_due (next_attempt_at) WHERE status = 'pending'`
+
+```text
+Limit  (cost=0.15..1.49 rows=10 width=30) (actual time=0.134..0.146 rows=10.00 loops=1)
+  Buffers: shared hit=123
+  ->  LockRows  (cost=0.15..24.61 rows=182 width=30) (actual time=0.133..0.144 rows=10.00 loops=1)
+        Buffers: shared hit=123
+        ->  Index Scan using idx_hitl_delivery_due on hitl_deliveries  (cost=0.15..22.79 rows=182 width=30) (actual time=0.126..0.133 rows=10.00 loops=1)
+              Index Cond: (next_attempt_at <= statement_timestamp())
+              Filter: (status = 'pending'::text)
+              Index Searches: 1
+              Buffers: shared hit=113
+Planning:
+  Buffers: shared hit=34
+Planning Time: 0.135 ms
+Execution Time: 0.168 ms
 ```

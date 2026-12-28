@@ -53,7 +53,7 @@ async function claimDueDeliveries(checkpointId?: string): Promise<Delivery[]> {
       .where(
         and(
           eq(hitlDeliveries.status, "pending"),
-          sql`${hitlDeliveries.nextAttemptAt} <= clock_timestamp()`,
+          sql`${hitlDeliveries.nextAttemptAt} <= statement_timestamp()`,
           checkpointId ? eq(hitlDeliveries.checkpointId, checkpointId) : undefined
         )
       )
@@ -162,7 +162,7 @@ export async function expireOverdueEverywhere(): Promise<number> {
       and(
         eq(hitlCheckpoints.state, "PENDING_APPROVAL"),
         isNotNull(hitlCheckpoints.expiresAt),
-        sql`${hitlCheckpoints.expiresAt} <= clock_timestamp()`
+        sql`${hitlCheckpoints.expiresAt} <= statement_timestamp()`
       )
     )
     .limit(50);
