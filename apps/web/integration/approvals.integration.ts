@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
-import { eq } from "drizzle-orm";
+import { eq, like } from "drizzle-orm";
 import { migrate } from "drizzle-orm/node-postgres/migrator";
 
 vi.mock("server-only", () => ({}));
@@ -12,10 +12,11 @@ vi.mock("next/server", async (importOriginal) => ({
 
 import { GET as readApproval } from "@/app/api/v1/hitl/checkpoints/[id]/route";
 import { POST as createApproval } from "@/app/api/v1/hitl/checkpoints/route";
+import { POST as sendOtlp } from "@/app/api/v1/otlp/v1/traces/route";
 import { POST as sendTraces } from "@/app/api/v1/traces/route";
 import type { OrgWorkspaceContext } from "@/dal/context";
 import { db } from "@/db";
-import { hitlCheckpoints, hitlDeliveries, traces } from "@/db/schema";
+import { hitlCheckpoints, hitlDeliveries, rateLimitBuckets, traces } from "@/db/schema";
 import { promoteTraceToEvalCase } from "@/dal/eval-cases";
 import { decideHitlCheckpoint, listHitlCheckpoints } from "@/dal/hitl";
 import { expireOverdueEverywhere, MAX_ATTEMPTS, sendDueMessages, type WebhookSender } from "@/dal/hitl-messages";
@@ -67,6 +68,77 @@ describe("creating an approval request", () => {
     expect(zero).toMatchObject({ confidenceBps: 0, estimatedImpactCents: 0 });
     const [saved] = await db.select().from(traces).where(eq(traces.id, empty!.traceId));
     expect(saved!.confidenceBps).toBeNull();
+  });
+});
+
+describe("asking twice", () => {
+  const ask = (key: string, idempotencyKey: string, extra: Record<string, unknown> = {}) =>
+    createApproval(apiRequest(PATH, { key, body: approvalBody(extra), headers: { "idempotency-key": idempotencyKey } }));
+  const saved = (ctx: OrgWorkspaceContext) => db.select().from(hitlCheckpoints).where(eq(hitlCheckpoints.orgId, ctx.orgId));
+
+  it("with the same key at the same moment makes one request", async () => {
+    const ctx = await createWorkspace();
+    const key = await createApiKey(ctx);
+    const answers = await Promise.all([ask(key, "refund-1"), ask(key, "refund-1"), ask(key, "refund-1")]);
+    expect(answers.map((answer) => answer.status).sort()).toEqual([200, 200, 201]);
+    const bodies = await Promise.all(answers.map((answer) => answer.json()));
+    expect(new Set(bodies.map((body) => body.checkpointId)).size).toBe(1);
+    expect(bodies.filter((body) => body.deduplicated)).toHaveLength(2);
+    expect(await saved(ctx)).toHaveLength(1);
+
+    await decide(ctx, bodies[0].checkpointId);
+    expect(await (await ask(key, "refund-1")).json()).toMatchObject({ checkpointId: bodies[0].checkpointId, state: "APPROVED" });
+  });
+
+  it("with the same key for something else is refused, and other keys and workspaces are separate", async () => {
+    const ctx = await createWorkspace();
+    const other = await createWorkspace();
+    const key = await createApiKey(ctx);
+    expect((await ask(key, "refund-1")).status).toBe(201);
+    const conflict = await ask(key, "refund-1", { proposedPayload: { amount_cents: 1 } });
+    expect(conflict.status).toBe(422);
+    expect((await conflict.json()).code).toBe("IDEMPOTENCY_CONFLICT");
+    expect((await ask(key, "refund-2")).status).toBe(201);
+    expect((await ask(await createApiKey(other), "refund-1")).status).toBe(201);
+    expect((await ask(key, "x".repeat(256))).status).toBe(400);
+    expect(await saved(ctx)).toHaveLength(2);
+    expect(await saved(other)).toHaveLength(1);
+  });
+
+  it("joins the trace a run has already sent under the same trace ID", async () => {
+    const ctx = await createWorkspace();
+    const key = await createApiKey(ctx);
+    const sent = await send(key, { externalTraceId: "tr_run_1" });
+    expect((await request(key, { externalTraceId: "tr_run_1" })).traceId).toBe(sent.traceIds[0]);
+  });
+});
+
+describe("a key over its limit", () => {
+  it("gets a 429 that says when to try again, while a wrong key still gets a 401", async () => {
+    const ctx = await createWorkspace();
+    const key = await createApiKey(ctx);
+    const { checkpointId } = await request(key);
+    await db.update(rateLimitBuckets).set({ count: 120 }).where(like(rateLimitBuckets.key, "api_key:%"));
+
+    const approval = { params: Promise.resolve({ id: checkpointId }) };
+    const answers = [
+      await readApproval(apiRequest(`${PATH}/${checkpointId}`, { key }), approval),
+      await createApproval(apiRequest(PATH, { key, body: approvalBody() })),
+      await sendTraces(apiRequest("/api/v1/traces", { key, body: {} })),
+      await sendOtlp(apiRequest("/api/v1/otlp/v1/traces", { key, body: {} })),
+    ];
+    for (const answer of answers) {
+      expect(answer.status).toBe(429);
+      const seconds = Number(answer.headers.get("retry-after"));
+      expect(seconds).toBeGreaterThan(0);
+      expect(seconds).toBeLessThanOrEqual(60);
+      expect(await answer.json()).toMatchObject({ code: "RATE_LIMITED", retryAfterSeconds: seconds });
+    }
+    const wrong = await readApproval(apiRequest(`${PATH}/${checkpointId}`, { key: `${key}x` }), approval);
+    expect(wrong.status).toBe(401);
+
+    await db.update(rateLimitBuckets).set({ resetAt: new Date(0) }).where(like(rateLimitBuckets.key, "api_key:%"));
+    expect((await readApproval(apiRequest(`${PATH}/${checkpointId}`, { key }), approval)).status).toBe(200);
   });
 });
 

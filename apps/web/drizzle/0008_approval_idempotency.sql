@@ -1,0 +1,4 @@
+ALTER TABLE "hitl_checkpoints" ADD COLUMN "idempotency_key" text;--> statement-breakpoint
+ALTER TABLE "hitl_checkpoints" ADD COLUMN "request_hash" text;--> statement-breakpoint
+CREATE UNIQUE INDEX "uq_hitl_org_idempotency" ON "hitl_checkpoints" USING btree ("org_id","idempotency_key") WHERE "hitl_checkpoints"."org_id" IS NOT NULL AND "hitl_checkpoints"."idempotency_key" IS NOT NULL;--> statement-breakpoint
+CREATE UNIQUE INDEX "uq_hitl_sandbox_idempotency" ON "hitl_checkpoints" USING btree ("sandbox_id","idempotency_key") WHERE "hitl_checkpoints"."sandbox_id" IS NOT NULL AND "hitl_checkpoints"."idempotency_key" IS NOT NULL;

@@ -415,6 +415,9 @@ export const hitlCheckpoints = pgTable(
     workerStatus: text("worker_status").$type<"succeeded" | "failed" | null>(),
     workerTraceId: uuid("worker_trace_id").references(() => traces.id, { onDelete: "set null" }),
     workerReportedAt: timestamp("worker_reported_at", { withTimezone: true }),
+    // The caller's key for one request, and a hash of what it asked for with that key.
+    idempotencyKey: text("idempotency_key"),
+    requestHash: text("request_hash"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
     decidedAt: timestamp("decided_at", { withTimezone: true }),
@@ -452,6 +455,12 @@ export const hitlCheckpoints = pgTable(
     index("idx_hitl_updated_seq").on(table.updatedAt.desc(), table.seq.desc()),
     index("idx_hitl_trace_id").on(table.traceId),
     index("idx_hitl_worker_trace_id").on(table.workerTraceId),
+    uniqueIndex("uq_hitl_org_idempotency")
+      .on(table.orgId, table.idempotencyKey)
+      .where(sql`${table.orgId} IS NOT NULL AND ${table.idempotencyKey} IS NOT NULL`),
+    uniqueIndex("uq_hitl_sandbox_idempotency")
+      .on(table.sandboxId, table.idempotencyKey)
+      .where(sql`${table.sandboxId} IS NOT NULL AND ${table.idempotencyKey} IS NOT NULL`),
     index("idx_hitl_overdue")
       .on(table.expiresAt)
       .where(sql`${table.state} = 'PENDING_APPROVAL' AND ${table.expiresAt} IS NOT NULL`),

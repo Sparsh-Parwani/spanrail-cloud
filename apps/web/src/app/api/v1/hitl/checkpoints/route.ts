@@ -17,9 +17,19 @@ import { REQUEST_TRACE_MODEL } from "@/dal/worker-reports";
 import { db } from "@/db";
 import { hitlCheckpoints, sandboxTenants, spans, traces } from "@/db/schema";
 import { assertSameOriginRequest, CsrfError } from "@/lib/csrf";
+import { RateLimitError, rateLimitResponse } from "@/lib/rate-limit";
 import { validateSafeCallbackUrl } from "@/lib/webhook-delivery";
 
 const MAX_CHECKPOINT_BODY_BYTES = 64 * 1024;
+const idempotencyKeySchema = z.string().trim().min(1).max(255);
+
+class IdempotencyConflictError extends Error {
+  readonly status = 422;
+  readonly code = "IDEMPOTENCY_CONFLICT";
+  constructor() {
+    super("This Idempotency-Key was already used for a different approval request.");
+  }
+}
 
 const createExternalCheckpointSchema = z.object({
   traceId: z.string().uuid().optional(),
@@ -61,6 +71,16 @@ export async function POST(request: NextRequest) {
       return NextResponse.json({ error: "Malformed JSON body." }, { status: 400 });
     }
 
+    const rawKey = request.headers.get("idempotency-key");
+    const parsedKey = rawKey === null ? null : idempotencyKeySchema.safeParse(rawKey);
+    if (parsedKey && !parsedKey.success) {
+      return NextResponse.json(
+        { error: "Idempotency-Key must be 1 to 255 characters.", code: "INVALID_IDEMPOTENCY_KEY" },
+        { status: 400 }
+      );
+    }
+    const idempotencyKey = parsedKey?.data ?? null;
+
     const authHeader = request.headers.get("authorization");
     let target:
       | { kind: "org"; orgId: string; tenantKey: string }
@@ -69,7 +89,7 @@ export async function POST(request: NextRequest) {
     if (authHeader && /^Bearer\s+/i.test(authHeader)) {
       const verifiedKey = await verifyOrgApiKeyHeader(authHeader);
       if (!verifiedKey) {
-        return NextResponse.json({ error: "Invalid or revoked API key." }, { status: 401 });
+        return NextResponse.json({ error: "Invalid or revoked API key.", code: "INVALID_API_KEY" }, { status: 401 });
       }
       target = { kind: "org", orgId: verifiedKey.orgId, tenantKey: `org:${verifiedKey.orgId}` };
     } else {
@@ -94,7 +114,10 @@ export async function POST(request: NextRequest) {
       windowMs: 60_000,
     });
     if (!rl.allowed) {
-      return NextResponse.json({ error: "Rate limit exceeded." }, { status: 429 });
+      return rateLimitResponse({
+        message: "Approval request rate limit exceeded (60 a minute).",
+        resetAt: rl.resetAt,
+      });
     }
 
     const parsed = createExternalCheckpointSchema.safeParse(body);
@@ -123,7 +146,39 @@ export async function POST(request: NextRequest) {
     const safePayload = sanitizeEditedPayload(parsed.data.proposedPayload, true, "proposedPayload") ?? {};
     const expiresAt = new Date(Date.now() + parsed.data.ttlSeconds * 1000);
 
+    // The signing secret stays out of the hash: a short one could be guessed from it.
+    const { callbackSecret, ...hashedFields } = parsed.data;
+    const requestHash = idempotencyKey
+      ? crypto.createHash("sha256").update(JSON.stringify(hashedFields)).digest("hex")
+      : null;
+    const checkpointTenant =
+      target.kind === "org"
+        ? eq(hitlCheckpoints.orgId, target.orgId)
+        : eq(hitlCheckpoints.sandboxId, target.sandboxId);
+    const traceTenant =
+      target.kind === "org" ? eq(traces.orgId, target.orgId) : eq(traces.sandboxId, target.sandboxId);
+
     const created = await db.transaction(async (tx) => {
+      // 0. A repeated key returns the first request, before anything is counted or written.
+      if (idempotencyKey) {
+        const lockName = `hitl_request:${target.tenantKey}:${idempotencyKey}`;
+        await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${lockName}, 0))`);
+        const [first] = await tx
+          .select({
+            id: hitlCheckpoints.id,
+            traceId: hitlCheckpoints.traceId,
+            state: hitlCheckpoints.state,
+            requestHash: hitlCheckpoints.requestHash,
+          })
+          .from(hitlCheckpoints)
+          .where(and(checkpointTenant, eq(hitlCheckpoints.idempotencyKey, idempotencyKey)))
+          .limit(1);
+        if (first) {
+          if (first.requestHash !== requestHash) throw new IdempotencyConflictError();
+          return { id: first.id, traceId: first.traceId, state: first.state, deduplicated: true };
+        }
+      }
+
       // 1. Atomic sandbox write-count increment INSIDE transaction
       if (target.kind === "sandbox") {
         const sbUpdated = await tx
@@ -149,11 +204,6 @@ export async function POST(request: NextRequest) {
 
       // 2. If caller supplied traceId, verify ownership & isFixtureBase = false (blocks cross-tenant write IDOR & fixture poisoning)
       if (traceId) {
-        const traceTenantFilter =
-          target.kind === "org"
-            ? eq(traces.orgId, target.orgId)
-            : eq(traces.sandboxId, target.sandboxId);
-
         const [ownedTrace] = await tx
           .select({ id: traces.id })
           .from(traces)
@@ -161,7 +211,7 @@ export async function POST(request: NextRequest) {
             and(
               eq(traces.id, traceId),
               eq(traces.isFixtureBase, false),
-              traceTenantFilter
+              traceTenant
             )
           )
           .limit(1);
@@ -170,15 +220,15 @@ export async function POST(request: NextRequest) {
           throw new NotFoundError("Trace not found in active workspace.");
         }
       } else {
-        if (target.kind === "org") await reserveOrgTraceQuota(tx, target.orgId, 1);
+        const externalTraceId =
+          parsed.data.externalTraceId ?? `tr_hitl_${crypto.randomBytes(8).toString("hex")}`;
         const [newTrace] = await tx
           .insert(traces)
           .values({
             orgId: target.kind === "org" ? target.orgId : null,
             sandboxId: target.kind === "sandbox" ? target.sandboxId : null,
             isFixtureBase: false,
-            externalTraceId:
-              parsed.data.externalTraceId ?? `tr_hitl_${crypto.randomBytes(8).toString("hex")}`,
+            externalTraceId,
             serviceName: parsed.data.agentName,
             environment: target.kind === "sandbox" ? "sandbox" : "production",
             promptVersion: "sdk",
@@ -194,28 +244,40 @@ export async function POST(request: NextRequest) {
             tags: ["sdk-hitl", "hitl_pause"],
             startedAt: new Date(),
           })
+          .onConflictDoNothing()
           .returning({ id: traces.id });
 
-        traceId = newTrace!.id;
-
-        const [gateSpan] = await tx
-          .insert(spans)
-          .values({
-            traceId,
-            parentSpanId: null,
-            name: `hitl.gate:${parsed.data.toolName}`,
-            kind: "hitl",
-            status: "pending_approval",
-            startOffsetMs: 0,
-            durationMs: 1,
-            attributesJson: {
-              source: "external_sdk",
-              tool: parsed.data.toolName,
-              proposed_payload: safePayload,
-            },
-          })
-          .returning({ id: spans.id });
-        spanId = gateSpan?.id ?? null;
+        if (newTrace) {
+          if (target.kind === "org") await reserveOrgTraceQuota(tx, target.orgId, 1);
+          traceId = newTrace.id;
+          const [gateSpan] = await tx
+            .insert(spans)
+            .values({
+              traceId,
+              parentSpanId: null,
+              name: `hitl.gate:${parsed.data.toolName}`,
+              kind: "hitl",
+              status: "pending_approval",
+              startOffsetMs: 0,
+              durationMs: 1,
+              attributesJson: {
+                source: "external_sdk",
+                tool: parsed.data.toolName,
+                proposed_payload: safePayload,
+              },
+            })
+            .returning({ id: spans.id });
+          spanId = gateSpan?.id ?? null;
+        } else {
+          // The run already sent a trace with this ID: the request belongs to it.
+          const [runTrace] = await tx
+            .select({ id: traces.id })
+            .from(traces)
+            .where(and(eq(traces.externalTraceId, externalTraceId), eq(traces.isFixtureBase, false), traceTenant))
+            .limit(1);
+          if (!runTrace) throw new NotFoundError("Trace not found in active workspace.");
+          traceId = runTrace.id;
+        }
       }
 
       const [cp] = await tx
@@ -227,9 +289,11 @@ export async function POST(request: NextRequest) {
           spanId,
           sourceKind: "sdk",
           callbackUrl: safeCallbackUrl,
-          callbackSecret: parsed.data.callbackSecret?.trim() || null,
+          callbackSecret: callbackSecret?.trim() || null,
           webhookStatus: safeCallbackUrl ? "pending" : null,
           expiresAt,
+          idempotencyKey,
+          requestHash,
           agentName: parsed.data.agentName,
           toolName: parsed.data.toolName,
           riskReason: parsed.data.riskReason,
@@ -246,11 +310,13 @@ export async function POST(request: NextRequest) {
           state: hitlCheckpoints.state,
         });
 
-      return cp!;
+      return { ...cp!, deduplicated: false };
     });
 
-    revalidateTag(`hitl:${target.tenantKey}`, { expire: 0 });
-    revalidateTag(`traces:${target.tenantKey}`, { expire: 0 });
+    if (!created.deduplicated) {
+      revalidateTag(`hitl:${target.tenantKey}`, { expire: 0 });
+      revalidateTag(`traces:${target.tenantKey}`, { expire: 0 });
+    }
     scheduleHitlMaintenance();
 
     return NextResponse.json(
@@ -259,10 +325,12 @@ export async function POST(request: NextRequest) {
         traceId: created.traceId,
         state: created.state,
         pollUrl: `/api/v1/hitl/checkpoints/${created.id}`,
+        deduplicated: created.deduplicated,
       },
-      { status: 201 }
+      { status: created.deduplicated ? 200 : 201 }
     );
   } catch (error) {
+    if (error instanceof RateLimitError) return rateLimitResponse(error);
     if (error instanceof NotFoundError) {
       return NextResponse.json({ error: error.message, code: error.code }, { status: 404 });
     }
@@ -275,7 +343,8 @@ export async function POST(request: NextRequest) {
     if (
       error instanceof CsrfError ||
       error instanceof AuthorizationError ||
-      error instanceof PayloadValidationError
+      error instanceof PayloadValidationError ||
+      error instanceof IdempotencyConflictError
     ) {
       return NextResponse.json(
         { error: error.message, code: error.code },
