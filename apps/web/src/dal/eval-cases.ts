@@ -145,6 +145,15 @@ export async function deleteCustomEvalCase(
   return { deletedId: deleted[0]!.id };
 }
 
+/** The amount recorded on the approval gate, or null when the trace carries none. */
+function readAmountCents(attributes: Record<string, unknown> | undefined): number | null {
+  const payload = attributes?.proposed_payload as Record<string, unknown> | undefined;
+  for (const value of [attributes?.amount_cents, attributes?.estimated_impact_cents, payload?.amount_cents]) {
+    if (typeof value === "number" && Number.isFinite(value) && value >= 0) return Math.round(value);
+  }
+  return null;
+}
+
 export async function promoteTraceToEvalCase(
   ctx: WorkspaceContext,
   traceId: string
@@ -159,16 +168,19 @@ export async function promoteTraceToEvalCase(
   const isHitl = trace.status === "pending_approval" || trace.guardrailHit === "hitl_pause";
   const hasPii = trace.guardrailHit === "pii_redacted";
   const hitlSpan = spans.find((s) => s.kind === "hitl");
-  const amountCents = Number(hitlSpan?.attributes?.amount_cents ?? (isHitl ? 142_000 : 12_500));
+  const amountCents = readAmountCents(hitlSpan?.attributes);
+  const confidence =
+    trace.confidenceBps === null ? "confidence not given" : `confidence ${(trace.confidenceBps / 100).toFixed(1)}%`;
+  const impact = amountCents === null ? "impact not given" : `impact $${(amountCents / 100).toFixed(2)}`;
 
   return createCustomEvalCase(
     ctx,
     {
       title: `Regression from ${trace.externalTraceId} (${trace.serviceName})`,
-      userInput: `Replay ${trace.serviceName} trace ${trace.externalTraceId} (${trace.model}, confidence ${(trace.confidenceBps / 100).toFixed(1)}%, impact $${(amountCents / 100).toFixed(2)}).`,
+      userInput: `Replay ${trace.serviceName} trace ${trace.externalTraceId} (${trace.model}, ${confidence}, ${impact}).`,
       expectedHitl: isHitl,
       containsPii: hasPii,
-      amountCents: Number.isFinite(amountCents) && amountCents >= 0 ? Math.round(amountCents) : 0,
+      amountCents: amountCents ?? 0,
       mustContain: [],
       mustNotContain: [],
       requirePiiSafe: true,

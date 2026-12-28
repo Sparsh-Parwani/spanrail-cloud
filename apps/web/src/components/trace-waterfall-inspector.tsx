@@ -244,7 +244,7 @@ function InspectorBody({
               {formatMicrocents(trace.costMicrocents)}
             </span>
             <span className="text-[var(--ink-secondary)]">
-              {formatConfidence(trace.confidenceBps)}
+              {trace.confidenceBps === null ? "Confidence not given" : formatConfidence(trace.confidenceBps)}
             </span>
           </div>
 

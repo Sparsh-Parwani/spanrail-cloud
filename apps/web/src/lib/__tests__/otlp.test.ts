@@ -64,6 +64,18 @@ describe("OTLP GenAI semantic conventions mapper & IPv6/IPv4 SSRF callback guard
     expect(trace.tokensIn).toBe(1000);
     expect(trace.tokensOut).toBe(200);
     expect(trace.costMicrocents).toBe(1500);
+    expect(trace.confidenceBps).toBeUndefined();
+  });
+
+  it("does not guess a confidence for a failed OTLP trace", () => {
+    const mapped = mapOtlpToSpanrailTraces({
+      resourceSpans: [{ scopeSpans: [{ spans: [{
+        traceId: "4bf92f3577b34da6a3ce929d0e0e4736", spanId: "00f067aa0ba902b7", name: "tool.refund",
+        startTimeUnixNano: "1765400000000000000", endTimeUnixNano: "1765400000420000000", status: { code: 2 },
+      }] }] }],
+    });
+    expect(mapped.traces[0]).toMatchObject({ status: "error" });
+    expect((mapped.traces[0] as Record<string, unknown>).confidenceBps).toBeUndefined();
   });
 
   it("blocks HTTP, localhost, IPv4 private/metadata/benchmarking, and bracketed IPv6 loopback/link-local/NAT64/multicast/compat SSRF URLs", async () => {

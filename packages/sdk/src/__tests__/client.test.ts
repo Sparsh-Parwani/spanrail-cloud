@@ -54,6 +54,13 @@ describe("@spanrail/sdk v0.2 client & inline guardrails", () => {
     expect(client.droppedCount()).toBe(0);
   });
 
+  it("sends a confidence only when the caller gave one", () => {
+    const client = createSpanrail({ apiKey: "test", baseUrl: "https://example.test", service: "test", flushIntervalMs: 0 });
+    expect(client.startTrace({ model: "test", provider: "custom" }).end()).not.toHaveProperty("confidenceBps");
+    expect(client.startTrace({ model: "test", provider: "custom", confidenceBps: 0 }).end().confidenceBps).toBe(0);
+    expect(client.startTrace({ model: "test", provider: "custom" }).end({ confidenceBps: 12_000 }).confidenceBps).toBe(10_000);
+  });
+
   it("shares alternating-tool detection in a run and isolates independent runs", async () => {
     const client = createSpanrail({ apiKey: "test", baseUrl: "https://example.test", service: "test", flushIntervalMs: 0 });
     const run = client.startTrace({ model: "test", provider: "custom" });

@@ -34,7 +34,7 @@ export interface RawTraceForGuardrails {
   tokensIn: number;
   tokensOut: number;
   costMicrocents: number;
-  confidenceBps: number;
+  confidenceBps: number | null;
   tags: string[];
   startedAt: Date;
   spans: RawSpanForGuardrails[];

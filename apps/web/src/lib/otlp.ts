@@ -261,7 +261,6 @@ export function mapOtlpToSpanrailTraces(rawPayload: unknown): {
         tokensIn,
         tokensOut,
         costMicrocents,
-        confidenceBps: b.hasError ? 5000 : 9500,
         tags: ["otlp", "gen_ai"],
         startedAt: new Date(b.minStartMs).toISOString(),
         spans: b.spans.map((s) => ({

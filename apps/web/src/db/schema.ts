@@ -217,7 +217,8 @@ export const traces = pgTable(
     tokensIn: integer("tokens_in").notNull().default(0),
     tokensOut: integer("tokens_out").notNull().default(0),
     costMicrocents: integer("cost_microcents").notNull().default(0),
-    confidenceBps: integer("confidence_bps").notNull().default(10000),
+    // Null means the sender gave no confidence.
+    confidenceBps: integer("confidence_bps"),
     starred: boolean("starred").notNull().default(false),
     reviewed: boolean("reviewed").notNull().default(false),
     tags: text("tags")
@@ -398,8 +399,9 @@ export const hitlCheckpoints = pgTable(
     toolName: text("tool_name").notNull(),
     riskReason: text("risk_reason").notNull(),
     irreversible: boolean("irreversible").notNull().default(true),
-    confidenceBps: integer("confidence_bps").notNull(),
-    estimatedImpactCents: integer("estimated_impact_cents").notNull().default(0),
+    // Null means the requester gave no confidence or no amount.
+    confidenceBps: integer("confidence_bps"),
+    estimatedImpactCents: integer("estimated_impact_cents"),
     proposedPayload: jsonb("proposed_payload").$type<Record<string, unknown>>().notNull(),
     editedPayload: jsonb("edited_payload").$type<Record<string, unknown> | null>(),
     state: text("state").notNull().default("PENDING_APPROVAL"),

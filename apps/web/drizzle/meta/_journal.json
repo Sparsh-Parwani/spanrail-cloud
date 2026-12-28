@@ -36,6 +36,13 @@
       "when": 1797419494358,
       "tag": "0004_curved_skullbuster",
       "breakpoints": true
+    },
+    {
+      "idx": 5,
+      "version": "7",
+      "when": 1798486458095,
+      "tag": "0005_optional_confidence_and_impact",
+      "breakpoints": true
     }
   ]
 }

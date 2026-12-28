@@ -37,6 +37,10 @@ export function formatMicrocents(microcents: number): string {
   return usdCompact.format(dollars);
 }
 
+export function formatImpact(cents: number | null): string {
+  return cents === null ? NOT_GIVEN : formatCents(cents);
+}
+
 export function formatCents(cents: number): string {
   return usdCompact.format(cents / 100);
 }
@@ -46,7 +50,10 @@ export function formatLatency(ms: number): string {
   return `${(ms / 1000).toFixed(2)}s`;
 }
 
-export function formatConfidence(bps: number): string {
+export const NOT_GIVEN = "Not given";
+
+export function formatConfidence(bps: number | null): string {
+  if (bps === null) return NOT_GIVEN;
   return `${(bps / 100).toFixed(1)}%`;
 }
 

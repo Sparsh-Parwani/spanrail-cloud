@@ -88,7 +88,8 @@ export interface WireTracePayload {
   tokensIn: number;
   tokensOut: number;
   costMicrocents: number;
-  confidenceBps: number;
+  /** Left out when the caller gave no confidence. */
+  confidenceBps?: number;
   tags: string[];
   startedAt: string;
   spans: WireSpanPayload[];

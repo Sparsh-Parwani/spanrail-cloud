@@ -53,8 +53,8 @@ export interface HitlCheckpointDto {
   toolName: string;
   riskReason: string;
   irreversible: boolean;
-  confidenceBps: number;
-  estimatedImpactCents: number;
+  confidenceBps: number | null;
+  estimatedImpactCents: number | null;
   proposedPayload: Record<string, unknown>;
   editedPayload: Record<string, unknown> | null;
   state: string;

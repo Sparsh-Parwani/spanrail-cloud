@@ -94,7 +94,7 @@ export const ingestTraceSchema = z.object({
   tokensIn: z.number().int().min(0).max(10_000_000).default(0),
   tokensOut: z.number().int().min(0).max(10_000_000).default(0),
   costMicrocents: z.number().int().min(0).max(1_000_000_000).optional(),
-  confidenceBps: z.number().int().min(0).max(10_000).default(9600),
+  confidenceBps: z.number().int().min(0).max(10_000).nullable().optional(),
   tags: z.array(z.string().min(1).max(48)).max(16).default([]),
   startedAt: z.string().datetime().optional(),
   spans: z.array(ingestSpanSchema).max(64).default([]),
@@ -137,7 +137,7 @@ export interface TraceRowDto {
   tokensIn: number;
   tokensOut: number;
   costMicrocents: number;
-  confidenceBps: number;
+  confidenceBps: number | null;
   starred: boolean;
   reviewed: boolean;
   tags: string[];
@@ -420,7 +420,7 @@ export async function ingestTraceBatch(params: {
         tokensIn: item.tokensIn,
         tokensOut: item.tokensOut,
         costMicrocents: computedCost,
-        confidenceBps: item.confidenceBps,
+        confidenceBps: item.confidenceBps ?? null,
         tags: item.tags,
         startedAt: item.startedAt ? new Date(item.startedAt) : new Date(),
         spans: item.spans,
@@ -697,7 +697,7 @@ type RawLedgerRow = {
   tokens_in: number;
   tokens_out: number;
   cost_microcents: number;
-  confidence_bps: number;
+  confidence_bps: number | null;
   starred: boolean;
   reviewed: boolean;
   tags: string[];
@@ -999,7 +999,7 @@ export async function queryTracesPage(
     tokensIn: Number(r.tokens_in),
     tokensOut: Number(r.tokens_out),
     costMicrocents: Number(r.cost_microcents),
-    confidenceBps: Number(r.confidence_bps),
+    confidenceBps: r.confidence_bps === null ? null : Number(r.confidence_bps),
     starred: Boolean(r.starred),
     reviewed: Boolean(r.reviewed),
     tags: Array.isArray(r.tags) ? r.tags : [],

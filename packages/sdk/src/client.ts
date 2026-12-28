@@ -416,6 +416,7 @@ export function createSpanrail(config: SpanrailConfig): SpanrailClient {
         const aggregatedCost =
           endOptions?.costMicrocents ?? traceSpans.reduce((sum, s) => sum + s.costMicrocents, 0);
         const finalStatus = endOptions?.status ?? "ok";
+        const confidenceBps = endOptions?.confidenceBps ?? options.confidenceBps;
 
         const rootSpan: WireSpanPayload = {
           id: rootSpanId,
@@ -451,10 +452,9 @@ export function createSpanrail(config: SpanrailConfig): SpanrailClient {
           tokensIn: aggregatedTokensIn,
           tokensOut: aggregatedTokensOut,
           costMicrocents: aggregatedCost,
-          confidenceBps: Math.max(
-            0,
-            Math.min(10_000, Math.round(endOptions?.confidenceBps ?? options.confidenceBps ?? 9500))
-          ),
+          ...(confidenceBps === undefined
+            ? {}
+            : { confidenceBps: Math.max(0, Math.min(10_000, Math.round(confidenceBps))) }),
           tags: Array.from(new Set([...(options.tags ?? []), ...(endOptions?.tags ?? [])])),
           startedAt: startedAtIso,
           spans: [rootSpan, ...traceSpans],

@@ -29,6 +29,7 @@ import type { HitlCheckpointDto } from "@/dal/hitl";
 import {
   formatCents,
   formatConfidence,
+  formatImpact,
   formatTimestamp,
   isTypingElement,
 } from "@/lib/format";
@@ -162,8 +163,10 @@ function HitlDecisionPane({
     return computeChangedKeys(checkpoint.proposedPayload, checkpoint.editedPayload);
   }, [actionMode, parsedEdit, checkpoint.proposedPayload, checkpoint.editedPayload]);
 
-  const exceedsSpend = checkpoint.estimatedImpactCents > spendThresholdCents;
-  const belowConfidence = checkpoint.confidenceBps < minConfidenceBps;
+  const exceedsSpend =
+    checkpoint.estimatedImpactCents !== null && checkpoint.estimatedImpactCents > spendThresholdCents;
+  const confidenceBps = checkpoint.confidenceBps;
+  const belowConfidence = confidenceBps !== null && confidenceBps < minConfidenceBps;
 
   return (
     <div
@@ -249,7 +252,7 @@ function HitlDecisionPane({
                   : "tabular-telemetry mt-1.5 font-mono text-[18px] font-semibold text-[var(--ink-primary)]"
               }
             >
-              {formatCents(checkpoint.estimatedImpactCents)}
+              {formatImpact(checkpoint.estimatedImpactCents)}
             </p>
           </div>
 
@@ -262,22 +265,26 @@ function HitlDecisionPane({
             </div>
             <p
               className={
-                belowConfidence
-                  ? "tabular-telemetry mt-1.5 font-mono text-[18px] font-semibold text-[var(--status-fail)]"
-                  : "tabular-telemetry mt-1.5 font-mono text-[18px] font-semibold text-[var(--status-pass)]"
+                confidenceBps === null
+                  ? "mt-1.5 font-mono text-[18px] font-semibold text-[var(--ink-secondary)]"
+                  : belowConfidence
+                    ? "tabular-telemetry mt-1.5 font-mono text-[18px] font-semibold text-[var(--status-fail)]"
+                    : "tabular-telemetry mt-1.5 font-mono text-[18px] font-semibold text-[var(--status-pass)]"
               }
             >
-              {formatConfidence(checkpoint.confidenceBps)}
+              {formatConfidence(confidenceBps)}
             </p>
             <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-[var(--bg-subtle)]" aria-hidden="true">
-              <div
-                className={
-                  belowConfidence
-                    ? "h-full origin-left rounded-full bg-[var(--status-fail)]"
-                    : "h-full origin-left rounded-full bg-[var(--status-pass)]"
-                }
-                style={{ transform: `scaleX(${Math.max(0.04, checkpoint.confidenceBps / 10000)})` }}
-              />
+              {confidenceBps === null ? null : (
+                <div
+                  className={
+                    belowConfidence
+                      ? "h-full origin-left rounded-full bg-[var(--status-fail)]"
+                      : "h-full origin-left rounded-full bg-[var(--status-pass)]"
+                  }
+                  style={{ transform: `scaleX(${Math.max(0.04, confidenceBps / 10000)})` }}
+                />
+              )}
             </div>
           </div>
         </div>
@@ -889,7 +896,7 @@ export function HitlWorkbench() {
                           <span className="text-[var(--ink-secondary)]">
                             {item.agentName} ·{" "}
                             <span className="text-[var(--accent-spark)]">
-                              {formatCents(item.estimatedImpactCents)}
+                              {item.estimatedImpactCents === null ? "Amount not given" : formatCents(item.estimatedImpactCents)}
                             </span>
                           </span>
                           <span className="inline-flex items-center gap-1 text-[var(--ink-secondary)]">
