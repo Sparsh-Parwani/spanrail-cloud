@@ -4,6 +4,7 @@ import { assertCapability, AuthorizationError, resolveWorkspaceContext } from "@
 import { getHitlCheckpointsDelta, listHitlCheckpoints } from "@/dal/hitl";
 import { runHitlMaintenance } from "@/dal/hitl-messages";
 import { consumeRateLimitBucket } from "@/dal/sandbox";
+import { rateLimitResponse } from "@/lib/rate-limit";
 
 export const maxDuration = 60;
 export const dynamic = "force-dynamic";
@@ -34,10 +35,7 @@ export async function GET(request: NextRequest) {
       windowMs: 60_000,
     });
     if (!rl.allowed) {
-      return NextResponse.json(
-        { error: "SSE reconnect rate limit exceeded.", code: "RATE_LIMITED" },
-        { status: 429 }
-      );
+      return rateLimitResponse({ message: "SSE reconnect rate limit exceeded.", resetAt: rl.resetAt });
     }
 
     const currentOpen = activeStreamsByTenant.get(ctx.tenantKey) ?? 0;

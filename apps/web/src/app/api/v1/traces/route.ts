@@ -16,6 +16,7 @@ import {
 } from "@/dal/traces";
 import { assertSameOriginRequest, CsrfError } from "@/lib/csrf";
 import { ingestPolarTraceEvent } from "@/lib/polar";
+import { RateLimitError, rateLimitResponse } from "@/lib/rate-limit";
 
 const MAX_INGEST_BYTES = 256 * 1024;
 
@@ -122,10 +123,7 @@ export async function POST(request: NextRequest) {
         windowMs: 60_000,
       });
       if (!rl.allowed) {
-        return NextResponse.json(
-          { error: "Ingestion rate limit exceeded (60 req/min).", code: "RATE_LIMITED" },
-          { status: 429 }
-        );
+        return rateLimitResponse({ message: "Ingestion rate limit exceeded (60 req/min).", resetAt: rl.resetAt });
       }
 
       target =
@@ -180,6 +178,7 @@ export async function POST(request: NextRequest) {
       { status: result.deduplicated ? 200 : 201 }
     );
   } catch (error) {
+    if (error instanceof RateLimitError) return rateLimitResponse(error);
     if (error instanceof CsrfError) {
       return NextResponse.json(
         { error: error.message, code: error.code },

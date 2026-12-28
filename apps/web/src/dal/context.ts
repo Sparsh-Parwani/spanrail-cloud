@@ -4,7 +4,7 @@ import { eq } from "drizzle-orm";
 import { cookies, headers } from "next/headers";
 import { redirect } from "next/navigation";
 import { ensureUserHasActiveOrganization } from "@/dal/org";
-import { findActiveSandboxByCookie, SANDBOX_COOKIE_NAME } from "@/dal/sandbox";
+import { consumeRateLimitBucket, findActiveSandboxByCookie, SANDBOX_COOKIE_NAME } from "@/dal/sandbox";
 import { db } from "@/db";
 import { organization } from "@/db/schema";
 import { auth } from "@/lib/auth";
@@ -17,6 +17,9 @@ import {
   type OrgRole,
   type WorkspaceCapability,
 } from "@/lib/permissions";
+import { RateLimitError } from "@/lib/rate-limit";
+
+const API_KEY_CALLS_PER_MINUTE = 120;
 
 const CRAWLER_UA_RE =
   /bot|crawler|spider|slurp|facebookexternalhit|twitterbot|slackbot|discordbot|whatsapp|linkedinbot|embedly|quora|pinterest|bingpreview|google-inspectiontool/i;
@@ -184,6 +187,10 @@ export function assertCapability(
   }
 }
 
+/**
+ * Returns the workspace of a valid key and null for any other. A valid key over its limit throws
+ * RateLimitError, so a busy worker is not told that its key is wrong.
+ */
 export async function verifyOrgApiKeyHeader(
   authorizationHeader: string | null
 ): Promise<{ orgId: string; keyId: string; keyName: string | null } | null> {
@@ -200,6 +207,18 @@ export async function verifyOrgApiKeyHeader(
 
   if (!verification?.valid || !verification.key?.referenceId) {
     return null;
+  }
+
+  const rate = await consumeRateLimitBucket({
+    key: `api_key:${verification.key.id}`,
+    limit: API_KEY_CALLS_PER_MINUTE,
+    windowMs: 60_000,
+  });
+  if (!rate.allowed) {
+    throw new RateLimitError(
+      `This API key is over its limit of ${API_KEY_CALLS_PER_MINUTE} calls a minute.`,
+      rate.resetAt
+    );
   }
 
   const orgId = String(verification.key.referenceId);

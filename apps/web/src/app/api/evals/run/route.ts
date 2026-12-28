@@ -6,6 +6,7 @@ import { executePromptDiffEval, runEvalRequestSchema } from "@/dal/evals";
 import { consumeRateLimitBucket } from "@/dal/sandbox";
 import { SandboxWriteCapError } from "@/dal/traces";
 import { assertSameOriginRequest, CsrfError } from "@/lib/csrf";
+import { rateLimitResponse } from "@/lib/rate-limit";
 
 export const maxDuration = 60;
 const MAX_EVAL_BODY_BYTES = 64 * 1024;
@@ -34,10 +35,7 @@ export async function POST(request: NextRequest) {
       windowMs: 60_000,
     });
     if (!rl.allowed) {
-      return NextResponse.json(
-        { error: "Evaluation rate limit exceeded (10/min).", code: "RATE_LIMITED" },
-        { status: 429 }
-      );
+      return rateLimitResponse({ message: "Evaluation rate limit exceeded (10/min).", resetAt: rl.resetAt });
     }
   } catch (error) {
     if (error instanceof CsrfError || error instanceof AuthorizationError) {

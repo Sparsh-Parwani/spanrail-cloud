@@ -9,6 +9,7 @@ import {
 import { executePromptDiffEval, runEvalRequestSchema } from "@/dal/evals";
 import { consumeRateLimitBucket } from "@/dal/sandbox";
 import { SandboxWriteCapError } from "@/dal/traces";
+import { RateLimitError, rateLimitResponse } from "@/lib/rate-limit";
 
 export const maxDuration = 60;
 const MAX_CI_EVAL_BODY_BYTES = 64 * 1024;
@@ -49,10 +50,7 @@ export async function POST(request: NextRequest) {
       windowMs: 60 * 60 * 1000,
     });
     if (!rl.allowed) {
-      return NextResponse.json(
-        { error: "CI eval rate limit exceeded (20/hr).", code: "RATE_LIMITED" },
-        { status: 429 }
-      );
+      return rateLimitResponse({ message: "CI eval rate limit exceeded (20/hr).", resetAt: rl.resetAt });
     }
 
     let body: unknown;
@@ -146,6 +144,7 @@ export async function POST(request: NextRequest) {
       { status: passed ? 200 : 422 }
     );
   } catch (error) {
+    if (error instanceof RateLimitError) return rateLimitResponse(error);
     if (error instanceof SandboxWriteCapError) {
       return NextResponse.json({ error: error.message, code: error.code }, { status: 429 });
     }

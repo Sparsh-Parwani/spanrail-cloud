@@ -43,7 +43,6 @@ export interface SettingsInitialData {
     name: string;
     maskedKey: string;
     enabled: boolean;
-    requestCount: number;
     lastRequest: string | null;
     expiresAt: string | null;
     createdAt: string;
@@ -134,7 +133,6 @@ export function SettingsWorkbench({ initialData }: { initialData: SettingsInitia
         name: res.data.name,
         maskedKey: res.data.maskedKey,
         enabled: true,
-        requestCount: 0,
         lastRequest: null,
         expiresAt: null,
         createdAt: new Date().toISOString(),
@@ -500,8 +498,8 @@ export function SettingsWorkbench({ initialData }: { initialData: SettingsInitia
                           {k.name}
                         </p>
                         <p className="font-mono text-[11px] text-[var(--ink-secondary)]">
-                          {k.maskedKey} · {k.requestCount} requests · created{" "}
-                          {formatTimestamp(k.createdAt)}
+                          {k.maskedKey} · {k.lastRequest ? `last used ${formatTimestamp(k.lastRequest)}` : "never used"} ·
+                          created {formatTimestamp(k.createdAt)}
                         </p>
                       </div>
                       {isAdmin ? (

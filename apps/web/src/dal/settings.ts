@@ -299,7 +299,6 @@ export async function listOrgMembersAndKeys(ctx: WorkspaceContext): Promise<{
     name: string;
     maskedKey: string;
     enabled: boolean;
-    requestCount: number;
     lastRequest: string | null;
     expiresAt: string | null;
     createdAt: string;
@@ -341,7 +340,6 @@ export async function listOrgMembersAndKeys(ctx: WorkspaceContext): Promise<{
         start: apikey.start,
         prefix: apikey.prefix,
         enabled: apikey.enabled,
-        requestCount: apikey.requestCount,
         lastRequest: apikey.lastRequest,
         expiresAt: apikey.expiresAt,
         createdAt: apikey.createdAt,
@@ -366,7 +364,6 @@ export async function listOrgMembersAndKeys(ctx: WorkspaceContext): Promise<{
       name: k.name ?? "Unnamed key",
       maskedKey: `${k.prefix ?? "sr_live_"}${k.start ?? "****"}...`,
       enabled: k.enabled,
-      requestCount: k.requestCount,
       lastRequest: k.lastRequest ? k.lastRequest.toISOString() : null,
       expiresAt: k.expiresAt ? k.expiresAt.toISOString() : null,
       createdAt: k.createdAt.toISOString(),

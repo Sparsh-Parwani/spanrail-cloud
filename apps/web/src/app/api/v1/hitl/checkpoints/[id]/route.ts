@@ -1,16 +1,29 @@
 import { and, eq } from "drizzle-orm";
 import { type NextRequest, NextResponse } from "next/server";
 import { z } from "zod";
-import { resolveWorkspaceContext, verifyOrgApiKeyHeader } from "@/dal/context";
+import { AuthorizationError, resolveWorkspaceContext, verifyOrgApiKeyHeader } from "@/dal/context";
 import { expireHitlCheckpoints } from "@/dal/hitl";
 import { scheduleHitlMaintenance } from "@/dal/hitl-messages";
 import { db } from "@/db";
 import { hitlCheckpoints } from "@/db/schema";
+import { RateLimitError, rateLimitResponse } from "@/lib/rate-limit";
 
-export async function GET(
-  request: NextRequest,
-  context: { params: Promise<{ id: string }> }
-) {
+type RouteContext = { params: Promise<{ id: string }> };
+
+export async function GET(request: NextRequest, context: RouteContext) {
+  try {
+    return await readCheckpoint(request, context);
+  } catch (error) {
+    if (error instanceof RateLimitError) return rateLimitResponse(error);
+    if (error instanceof AuthorizationError) {
+      return NextResponse.json({ error: error.message, code: error.code }, { status: error.status });
+    }
+    console.error("[api/v1/hitl/checkpoints/[id] GET] Failed:", error);
+    return NextResponse.json({ error: "Failed to read the checkpoint." }, { status: 500 });
+  }
+}
+
+async function readCheckpoint(request: NextRequest, context: RouteContext) {
   const { id } = await context.params;
   if (!z.string().uuid().safeParse(id).success) {
     return NextResponse.json({ error: "Checkpoint not found." }, { status: 404 });
@@ -21,7 +34,7 @@ export async function GET(
   if (authHeader && /^Bearer\s+/i.test(authHeader)) {
     const verified = await verifyOrgApiKeyHeader(authHeader);
     if (!verified) {
-      return NextResponse.json({ error: "Invalid API key." }, { status: 401 });
+      return NextResponse.json({ error: "Invalid or revoked API key.", code: "INVALID_API_KEY" }, { status: 401 });
     }
     tenant = { kind: "org", orgId: verified.orgId };
   } else {

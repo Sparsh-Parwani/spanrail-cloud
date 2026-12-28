@@ -99,11 +99,8 @@ export const auth = betterAuth({
       references: "organization",
       defaultPrefix: "sr_live_",
       requireName: true,
-      rateLimit: {
-        enabled: true,
-        timeWindow: 60_000,
-        maxRequests: 120,
-      },
+      // verifyOrgApiKeyHeader counts each key's calls, so it can answer 429 instead of 401.
+      rateLimit: { enabled: false },
     }),
     polar({
       client: getPolarCore(),

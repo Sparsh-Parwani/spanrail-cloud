@@ -6,6 +6,7 @@ import {
   resolveWorkspaceContext,
   verifyOrgApiKeyHeader,
 } from "@/dal/context";
+import { scheduleHitlMaintenance } from "@/dal/hitl-messages";
 import { consumeRateLimitBucket } from "@/dal/sandbox";
 import {
   ingestTraceBatch,
@@ -15,6 +16,7 @@ import {
 import { assertSameOriginRequest, CsrfError } from "@/lib/csrf";
 import { mapOtlpToSpanrailTraces } from "@/lib/otlp";
 import { ingestPolarTraceEvent } from "@/lib/polar";
+import { RateLimitError, rateLimitResponse } from "@/lib/rate-limit";
 
 const MAX_OTLP_BYTES = 256 * 1024;
 
@@ -56,7 +58,7 @@ export async function POST(request: NextRequest) {
         windowMs: 60_000,
       });
       if (!rl.allowed) {
-        return NextResponse.json({ error: "OTLP ingestion rate limit exceeded." }, { status: 429 });
+        return rateLimitResponse({ message: "OTLP ingestion rate limit exceeded (60 req/min).", resetAt: rl.resetAt });
       }
       target =
         ctx.kind === "org"
@@ -80,6 +82,7 @@ export async function POST(request: NextRequest) {
       idempotencyKey,
     });
 
+    scheduleHitlMaintenance();
     if (!result.deduplicated) {
       revalidateTag(`traces:${tenantTagKey}`, { expire: 0 });
       if (result.linkedCheckpointIds.length > 0) revalidateTag(`hitl:${tenantTagKey}`, { expire: 0 });
@@ -115,6 +118,7 @@ export async function POST(request: NextRequest) {
       { status: 200 }
     );
   } catch (error) {
+    if (error instanceof RateLimitError) return rateLimitResponse(error);
     if (error instanceof CsrfError || error instanceof AuthorizationError) {
       return NextResponse.json({ error: error.message, code: error.code }, { status: error.status });
     }

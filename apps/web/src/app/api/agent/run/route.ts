@@ -6,6 +6,7 @@ import { AuthorizationError, resolveWorkspaceContext } from "@/dal/context";
 import { consumeRateLimitBucket } from "@/dal/sandbox";
 import { QuotaExceededError, SandboxWriteCapError } from "@/dal/traces";
 import { assertSameOriginRequest, CsrfError } from "@/lib/csrf";
+import { rateLimitResponse } from "@/lib/rate-limit";
 
 export const maxDuration = 60;
 const MAX_BODY_BYTES = 64 * 1024;
@@ -43,10 +44,7 @@ export async function POST(request: NextRequest) {
       windowMs: 60_000,
     });
     if (!rl.allowed) {
-      return NextResponse.json(
-        { error: "Demo agent rate limit exceeded (20/min).", code: "RATE_LIMITED" },
-        { status: 429 }
-      );
+      return rateLimitResponse({ message: "Demo agent rate limit exceeded (20/min).", resetAt: rl.resetAt });
     }
 
     let body: unknown = {};
