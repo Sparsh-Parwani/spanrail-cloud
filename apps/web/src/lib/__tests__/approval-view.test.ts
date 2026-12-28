@@ -1,0 +1,31 @@
+import { describe, expect, it } from "vitest";
+import { getApprovalStatus, getSpendImpact } from "@/lib/approval-view";
+
+const refund = { estimatedImpactCents: 142_000, proposedPayload: { amount_cents: 142_000 }, editedPayload: null };
+
+describe("spend impact after an edit", () => {
+  it("shows the first amount until something changes it", () => {
+    expect(getSpendImpact(refund)).toEqual({ cents: 142_000, note: null });
+  });
+  it("follows the saved edit and the draft being typed", () => {
+    expect(getSpendImpact({ ...refund, editedPayload: { amount_cents: 45_000 } })).toEqual({ cents: 45_000, note: "Edited, was $1,420.00" });
+    expect(getSpendImpact(refund, { amount_cents: 9_900 })).toEqual({ cents: 9_900, note: "Edited, was $1,420.00" });
+  });
+  it("does not show the old amount when the edit removes it", () => {
+    expect(getSpendImpact(refund, {})).toEqual({ cents: null, note: "Edited, was $1,420.00" });
+  });
+  it("marks an estimate it cannot recalculate as the first one", () => {
+    expect(getSpendImpact({ ...refund, estimatedImpactCents: 200_000 }, { amount_cents: 1 })).toEqual({ cents: 200_000, note: "First estimate, before the edit" });
+  });
+  it("leaves an edit to another field alone", () => {
+    expect(getSpendImpact(refund, { amount_cents: 142_000, note: "ok" })).toEqual({ cents: 142_000, note: null });
+  });
+});
+
+describe("approval state words", () => {
+  it.each(["PENDING_APPROVAL", "APPROVED", "EDITED_APPROVED", "COMPLETED", "REJECTED", "EXPIRED", "SOMETHING_NEW"])(
+    "never shows the raw value %s", (state) => {
+      expect(getApprovalStatus({ state }).label).not.toContain(state);
+      expect(getApprovalStatus({ state }).label).not.toMatch(/_|retrying/i);
+    });
+});

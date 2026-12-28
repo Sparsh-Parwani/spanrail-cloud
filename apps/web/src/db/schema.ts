@@ -418,6 +418,7 @@ export const hitlCheckpoints = pgTable(
     check("chk_hitl_source_kind", sql`${table.sourceKind} IN ('demo','sdk')`),
     check("chk_hitl_confidence_bps", sql`${table.confidenceBps} BETWEEN 0 AND 10000`),
     check("chk_hitl_impact_cents", sql`${table.estimatedImpactCents} >= 0`),
+    // REJECTED_RETRYING is never written. The value stays allowed so this check does not change.
     check(
       "chk_hitl_state",
       sql`${table.state} IN ('PENDING_APPROVAL','APPROVED','EDITED_APPROVED','REJECTED','REJECTED_RETRYING','COMPLETED','EXPIRED')`

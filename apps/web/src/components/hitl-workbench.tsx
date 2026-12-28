@@ -13,8 +13,10 @@ import {
   Play,
   RotateCcw,
   ShieldAlert,
+  TimerOff,
   X,
   XCircle,
+  type LucideIcon,
 } from "lucide-react";
 import Link from "next/link";
 import { useSearchParams, useRouter } from "next/navigation";
@@ -26,6 +28,7 @@ import {
   type AgentScenario,
 } from "@/components/workspace-live-context";
 import type { HitlCheckpointDto } from "@/dal/hitl";
+import { getApprovalStatus, getSpendImpact, type ApprovalTone } from "@/lib/approval-view";
 import {
   formatCents,
   formatConfidence,
@@ -45,42 +48,40 @@ function formatElapsedSeconds(createdIso: string, nowMs: number): string {
   return `${hrs}h ${mins % 60}m`;
 }
 
-function getCheckpointStateBadge(state: string): { label: string; className: string } {
-  switch (state) {
-    case "PENDING_APPROVAL":
-      return {
-        label: "Pending approval",
-        className:
-          "bg-[var(--accent-spark-badge-bg)] text-[var(--accent-spark)] border border-[rgba(242,153,74,0.32)]",
-      };
-    case "COMPLETED":
-      return { label: "Demo completed", className: "bg-[var(--status-pass-badge-bg)] text-[var(--status-pass)]" };
-    case "APPROVED":
-      return {
-        label: "Approved · worker pending",
-        className:
-          "bg-[var(--status-pass-badge-bg)] text-[var(--status-pass)] border border-[rgba(52,211,153,0.28)]",
-      };
-    case "EDITED_APPROVED":
-      return {
-        label: "Edited & approved",
-        className:
-          "bg-[var(--status-edited-badge-bg)] text-[var(--status-edited)] border border-[rgba(192,132,252,0.3)]",
-      };
-    case "REJECTED":
-    case "REJECTED_RETRYING":
-      return {
-        label: state === "REJECTED" ? "Rejected" : "Rejected · retrying",
-        className:
-          "bg-[var(--status-fail-badge-bg)] text-[var(--status-fail)] border border-[rgba(248,113,113,0.28)]",
-      };
-    default:
-      return {
-        label: state,
-        className:
-          "bg-[var(--bg-subtle)] text-[var(--ink-secondary)] border border-[var(--border-whisper)]",
-      };
-  }
+const TONE_STYLE: Record<ApprovalTone, { className: string; Icon: LucideIcon }> = {
+  waiting: {
+    className:
+      "bg-[var(--accent-spark-badge-bg)] text-[var(--accent-spark)] border border-[rgba(242,153,74,0.32)]",
+    Icon: Clock,
+  },
+  pass: {
+    className:
+      "bg-[var(--status-pass-badge-bg)] text-[var(--status-pass)] border border-[rgba(52,211,153,0.28)]",
+    Icon: Check,
+  },
+  fail: {
+    className:
+      "bg-[var(--status-fail-badge-bg)] text-[var(--status-fail)] border border-[rgba(248,113,113,0.28)]",
+    Icon: X,
+  },
+  neutral: {
+    className:
+      "bg-[var(--bg-subtle)] text-[var(--ink-secondary)] border border-[var(--border-whisper)]",
+    Icon: TimerOff,
+  },
+};
+
+function ApprovalStatusBadge({ checkpoint, compact = false }: { checkpoint: HitlCheckpointDto; compact?: boolean }) {
+  const status = getApprovalStatus(checkpoint);
+  const { className, Icon } = TONE_STYLE[status.tone];
+  return (
+    <span
+      className={`inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 font-mono ${compact ? "text-[10px]" : "text-[11px]"} ${className}`}
+    >
+      <Icon className="h-3 w-3 shrink-0" aria-hidden="true" />
+      <span>{status.label}</span>
+    </span>
+  );
 }
 
 function computeChangedKeys(
@@ -137,7 +138,6 @@ function HitlDecisionPane({
   onCloseMobile,
 }: DecisionPaneProps) {
   const isPending = checkpoint.state === "PENDING_APPROVAL";
-  const badge = getCheckpointStateBadge(checkpoint.state);
 
   const parsedEdit = useMemo<
     { ok: true; value: Record<string, unknown> } | { ok: false; error: string }
@@ -163,8 +163,11 @@ function HitlDecisionPane({
     return computeChangedKeys(checkpoint.proposedPayload, checkpoint.editedPayload);
   }, [actionMode, parsedEdit, checkpoint.proposedPayload, checkpoint.editedPayload]);
 
-  const exceedsSpend =
-    checkpoint.estimatedImpactCents !== null && checkpoint.estimatedImpactCents > spendThresholdCents;
+  const impact = getSpendImpact(
+    checkpoint,
+    isPending && actionMode === "edit" && parsedEdit.ok ? parsedEdit.value : null
+  );
+  const exceedsSpend = impact.cents !== null && impact.cents > spendThresholdCents;
   const confidenceBps = checkpoint.confidenceBps;
   const belowConfidence = confidenceBps !== null && confidenceBps < minConfidenceBps;
 
@@ -182,9 +185,7 @@ function HitlDecisionPane({
             <h2 className="font-mono text-[14px] font-semibold text-[var(--ink-primary)]">
               {checkpoint.toolName}
             </h2>
-            <span className={`rounded px-1.5 py-0.5 font-mono text-[11px] ${badge.className}`}>
-              {badge.label}
-            </span>
+            <ApprovalStatusBadge checkpoint={checkpoint} />
             <span className="rounded bg-[var(--bg-subtle)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--ink-secondary)]">
               {checkpoint.sourceKind === "sdk" ? "External SDK" : "Demo simulation"}
             </span>
@@ -252,8 +253,9 @@ function HitlDecisionPane({
                   : "tabular-telemetry mt-1.5 font-mono text-[18px] font-semibold text-[var(--ink-primary)]"
               }
             >
-              {formatImpact(checkpoint.estimatedImpactCents)}
+              {formatImpact(impact.cents)}
             </p>
+            <p className="mt-1 min-h-4 text-[11px] text-[var(--ink-secondary)]">{impact.note}</p>
           </div>
 
           <div className="rounded-lg border border-[var(--border-whisper)] bg-[var(--bg-canvas)] p-3">
@@ -616,7 +618,7 @@ export function HitlWorkbench() {
                   ...c,
                   state:
                     decision === "reject"
-                      ? target.sourceKind === "sdk" ? "REJECTED" : "REJECTED_RETRYING"
+                      ? "REJECTED"
                       : decision === "edit_approve"
                         ? "EDITED_APPROVED"
                         : "APPROVED",
@@ -861,7 +863,7 @@ export function HitlWorkbench() {
                 {visibleList.map((item) => {
                   const isSelected = activeCheckpoint?.id === item.id;
                   const isPending = item.state === "PENDING_APPROVAL";
-                  const badge = getCheckpointStateBadge(item.state);
+                  const impactCents = getSpendImpact(item).cents;
 
                   return (
                     <li key={item.id}>
@@ -881,11 +883,7 @@ export function HitlWorkbench() {
                           <span className="truncate font-mono text-[13px] font-semibold text-[var(--ink-primary)]">
                             {item.toolName}
                           </span>
-                          <span
-                            className={`shrink-0 rounded px-1.5 py-0.5 font-mono text-[10px] ${badge.className}`}
-                          >
-                            {badge.label}
-                          </span>
+                          <ApprovalStatusBadge checkpoint={item} compact />
                         </span>
 
                         <span className="line-clamp-2 text-[12px] text-[var(--ink-secondary)]">
@@ -896,7 +894,7 @@ export function HitlWorkbench() {
                           <span className="text-[var(--ink-secondary)]">
                             {item.agentName} ·{" "}
                             <span className="text-[var(--accent-spark)]">
-                              {item.estimatedImpactCents === null ? "Amount not given" : formatCents(item.estimatedImpactCents)}
+                              {impactCents === null ? "Amount not given" : formatCents(impactCents)}
                             </span>
                           </span>
                           <span className="inline-flex items-center gap-1 text-[var(--ink-secondary)]">
