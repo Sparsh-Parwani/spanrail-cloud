@@ -296,6 +296,7 @@ export const ingestIdempotencyKeys = pgTable(
         externalTraceIds: string[];
         redactionsApplied: number;
         loopsBlocked: number;
+        linkedCheckpointIds?: string[];
       }>()
       .notNull()
       .default(
@@ -410,6 +411,10 @@ export const hitlCheckpoints = pgTable(
     decidedByLabel: text("decided_by_label"),
     decisionNote: text("decision_note"),
     executionResult: jsonb("execution_result").$type<Record<string, unknown> | null>(),
+    // What the customer's worker reported about an approved request, and the trace that says so.
+    workerStatus: text("worker_status").$type<"succeeded" | "failed" | null>(),
+    workerTraceId: uuid("worker_trace_id").references(() => traces.id, { onDelete: "set null" }),
+    workerReportedAt: timestamp("worker_reported_at", { withTimezone: true }),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
     decidedAt: timestamp("decided_at", { withTimezone: true }),
@@ -424,6 +429,10 @@ export const hitlCheckpoints = pgTable(
       sql`${table.state} IN ('PENDING_APPROVAL','APPROVED','EDITED_APPROVED','REJECTED','REJECTED_RETRYING','COMPLETED','EXPIRED')`
     ),
     check("chk_hitl_version", sql`${table.version} >= 1`),
+    check(
+      "chk_hitl_worker_status",
+      sql`${table.workerStatus} IS NULL OR ${table.workerStatus} IN ('succeeded','failed')`
+    ),
     check(
       "chk_hitl_tenancy",
       sql`(${table.orgId} IS NOT NULL AND ${table.sandboxId} IS NULL) OR (${table.orgId} IS NULL AND ${table.sandboxId} IS NOT NULL)`
@@ -442,6 +451,7 @@ export const hitlCheckpoints = pgTable(
       .where(sql`${table.sandboxId} IS NOT NULL`),
     index("idx_hitl_updated_seq").on(table.updatedAt.desc(), table.seq.desc()),
     index("idx_hitl_trace_id").on(table.traceId),
+    index("idx_hitl_worker_trace_id").on(table.workerTraceId),
     index("idx_hitl_org_change").on(table.orgId, table.changeSeq),
     index("idx_hitl_sandbox_change").on(table.sandboxId, table.changeSeq),
   ]

@@ -12,6 +12,7 @@ import {
 import { PayloadValidationError, sanitizeEditedPayload } from "@/dal/hitl";
 import { consumeRateLimitBucket } from "@/dal/sandbox";
 import { NotFoundError, QuotaExceededError, reserveOrgTraceQuota, SandboxWriteCapError } from "@/dal/traces";
+import { REQUEST_TRACE_MODEL } from "@/dal/worker-reports";
 import { db } from "@/db";
 import { hitlCheckpoints, sandboxTenants, spans, traces } from "@/db/schema";
 import { assertSameOriginRequest, CsrfError } from "@/lib/csrf";
@@ -180,7 +181,7 @@ export async function POST(request: NextRequest) {
             serviceName: parsed.data.agentName,
             environment: target.kind === "sandbox" ? "sandbox" : "production",
             promptVersion: "sdk",
-            model: "external-sdk",
+            model: REQUEST_TRACE_MODEL,
             provider: "custom",
             status: "pending_approval",
             guardrailHit: "hitl_pause",

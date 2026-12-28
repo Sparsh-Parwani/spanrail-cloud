@@ -82,6 +82,7 @@ export async function POST(request: NextRequest) {
 
     if (!result.deduplicated) {
       revalidateTag(`traces:${tenantTagKey}`, { expire: 0 });
+      if (result.linkedCheckpointIds.length > 0) revalidateTag(`hitl:${tenantTagKey}`, { expire: 0 });
       if (target.kind === "org" && result.insertedCount > 0 && result.polarExternalCustomerId) {
         const extCust = result.polarExternalCustomerId;
         const orgId = target.orgId;
@@ -108,6 +109,7 @@ export async function POST(request: NextRequest) {
           traceIds: result.traceIds,
           redactionsApplied: result.redactionsApplied,
           loopsBlocked: result.loopsBlocked,
+          linkedCheckpointIds: result.linkedCheckpointIds,
         },
       },
       { status: 200 }

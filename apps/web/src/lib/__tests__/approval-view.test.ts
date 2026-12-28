@@ -25,7 +25,18 @@ describe("spend impact after an edit", () => {
 describe("approval state words", () => {
   it.each(["PENDING_APPROVAL", "APPROVED", "EDITED_APPROVED", "COMPLETED", "REJECTED", "EXPIRED", "SOMETHING_NEW"])(
     "never shows the raw value %s", (state) => {
-      expect(getApprovalStatus({ state }).label).not.toContain(state);
-      expect(getApprovalStatus({ state }).label).not.toMatch(/_|retrying/i);
+      expect(getApprovalStatus({ state, workerStatus: null }).label).not.toContain(state);
+      expect(getApprovalStatus({ state, workerStatus: null }).label).not.toMatch(/_|retrying/i);
     });
+
+  it.each([
+    ["APPROVED", null, "Approved · worker pending", "waiting"],
+    ["APPROVED", "succeeded", "Approved · worker succeeded", "pass"],
+    ["APPROVED", "failed", "Approved · worker failed", "fail"],
+    ["EDITED_APPROVED", null, "Edited · worker pending", "waiting"],
+    ["EDITED_APPROVED", "succeeded", "Edited · worker succeeded", "pass"],
+    ["EDITED_APPROVED", "failed", "Edited · worker failed", "fail"],
+  ] as const)("shows %s with the worker's result %s", (state, workerStatus, label, tone) => {
+    expect(getApprovalStatus({ state, workerStatus })).toEqual({ label, tone });
+  });
 });

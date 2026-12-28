@@ -62,6 +62,9 @@ export interface HitlCheckpointDto {
   decidedByLabel: string | null;
   decisionNote: string | null;
   executionResult: Record<string, unknown> | null;
+  workerStatus: "succeeded" | "failed" | null;
+  workerTraceId: string | null;
+  workerReportedAt: string | null;
   createdAt: string;
   updatedAt: string;
   decidedAt: string | null;
@@ -133,6 +136,9 @@ function mapCheckpointRow(row: typeof hitlCheckpoints.$inferSelect): HitlCheckpo
     decidedByLabel: row.decidedByLabel,
     decisionNote: row.decisionNote,
     executionResult: row.executionResult,
+    workerStatus: row.workerStatus ?? null,
+    workerTraceId: row.workerTraceId ?? null,
+    workerReportedAt: row.workerReportedAt ? row.workerReportedAt.toISOString() : null,
     createdAt: row.createdAt.toISOString(),
     updatedAt: row.updatedAt.toISOString(),
     decidedAt: row.decidedAt ? row.decidedAt.toISOString() : null,
@@ -216,6 +222,26 @@ export async function expireHitlCheckpoints(ctx: WorkspaceContext) {
     FOR UPDATE SKIP LOCKED
   ) UPDATE ${hitlCheckpoints} SET state = 'EXPIRED', updated_at = clock_timestamp(),
     version = version + 1 FROM expired WHERE ${hitlCheckpoints.id} = expired.id`);
+}
+
+type Transaction = Parameters<Parameters<typeof db.transaction>[0]>[0];
+
+/** Closes the trace and gate span that an SDK request opened for itself. */
+async function settleRequestTrace(
+  tx: Transaction,
+  input: { traceId: string; spanId: string; status: "ok" | "blocked"; attributes: Record<string, unknown> }
+) {
+  await tx
+    .update(spans)
+    .set({
+      status: input.status,
+      attributesJson: sql`${spans.attributesJson} || ${JSON.stringify(input.attributes)}::jsonb`,
+    })
+    .where(and(eq(spans.id, input.spanId), eq(spans.traceId, input.traceId)));
+  await tx
+    .update(traces)
+    .set({ status: input.status })
+    .where(and(eq(traces.id, input.traceId), eq(traces.status, "pending_approval")));
 }
 
 export async function decideHitlCheckpoint(
@@ -403,6 +429,19 @@ export async function decideHitlCheckpoint(
 
     if (!isDemoSimulation) {
       // Approval authorizes the customer's worker. Only that worker can report execution.
+      if (existing.spanId) {
+        await settleRequestTrace(tx, {
+          traceId: traceRow.id,
+          spanId: existing.spanId,
+          status: input.decision === "reject" ? "blocked" : "ok",
+          attributes: {
+            decision: input.decision,
+            decided_by: operatorLabel,
+            decided_at: now.toISOString(),
+            waited_ms: Math.max(0, now.getTime() - existing.createdAt.getTime()),
+          },
+        });
+      }
       return { updatedCheckpoint, resumedSpanId: null,
         callbackUrl: existing.callbackUrl ?? null, callbackSecret: existing.callbackSecret ?? null };
     }

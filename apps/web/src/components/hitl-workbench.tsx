@@ -99,6 +99,45 @@ function computeChangedKeys(
   return changed;
 }
 
+function getOutcomeSentence(checkpoint: HitlCheckpointDto): string {
+  if (checkpoint.state === "EXPIRED") return "Nobody decided in time. The worker must not run this request.";
+  if (checkpoint.state === "REJECTED") return "Rejected. The worker must not run this request.";
+  if (checkpoint.workerStatus === "succeeded") return "The worker reported success.";
+  if (checkpoint.workerStatus === "failed") return "The worker reported a failure.";
+  return "Approved. The worker has not reported a result yet.";
+}
+
+/** What happened to an SDK request after it left the pending list. */
+function ExternalOutcome({ checkpoint }: { checkpoint: HitlCheckpointDto }) {
+  const linkClass =
+    "inline-flex min-h-11 items-center gap-1.5 text-[13px] text-[var(--accent-brand-text)] underline";
+  return (
+    <section
+      aria-label="Outcome"
+      className="space-y-2 rounded-lg border border-[var(--border-whisper)] bg-[var(--bg-canvas)] p-3.5"
+    >
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <ApprovalStatusBadge checkpoint={checkpoint} />
+        {checkpoint.decidedByLabel ? (
+          <span className="font-mono text-[11px] text-[var(--ink-secondary)]">
+            By {checkpoint.decidedByLabel}
+          </span>
+        ) : null}
+      </div>
+      <p className="text-[13px] text-[var(--ink-primary)]">{getOutcomeSentence(checkpoint)}</p>
+      {checkpoint.decisionNote ? (
+        <p className="text-[12px] text-[var(--ink-secondary)]">Note: {checkpoint.decisionNote}</p>
+      ) : null}
+      {checkpoint.workerTraceId ? (
+        <Link href={`/?trace=${encodeURIComponent(checkpoint.workerTraceId)}`} className={linkClass}>
+          <span>Open the worker&apos;s trace</span>
+          <ExternalLink className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+        </Link>
+      ) : null}
+    </section>
+  );
+}
+
 interface DecisionPaneProps {
   checkpoint: HitlCheckpointDto;
   canDecide: boolean;
@@ -463,6 +502,8 @@ function HitlDecisionPane({
             </pre>
           </section>
         ) : null}
+
+        {checkpoint.sourceKind === "sdk" && !isPending ? <ExternalOutcome checkpoint={checkpoint} /> : null}
       </div>
 
       {isPending && actionMode === "idle" ? (
@@ -674,13 +715,15 @@ export function HitlWorkbench() {
         await queryClient.invalidateQueries({ queryKey: ["traces"] });
 
         toast.success(
-          target.sourceKind === "sdk" ? "Decision recorded; awaiting external worker" : decision === "reject"
+          target.sourceKind === "sdk" ? "Decision saved" : decision === "reject"
             ? "Demo simulation: rejected and replanned"
             : decision === "edit_approve"
               ? "Demo simulation: edited payload approved"
               : "Demo simulation: approved",
           {
-            description: res.data.resumedSpanId ? `Demo simulation appended span ${res.data.resumedSpanId.slice(0, 8)} to trace` : "Decision recorded. External worker execution has not been reported.",
+            description: res.data.resumedSpanId
+              ? `Demo simulation appended span ${res.data.resumedSpanId.slice(0, 8)} to trace`
+              : getOutcomeSentence(res.data.checkpoint),
           }
         );
       }

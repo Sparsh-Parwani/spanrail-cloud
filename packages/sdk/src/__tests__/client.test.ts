@@ -61,6 +61,18 @@ describe("@spanrail/sdk v0.2 client & inline guardrails", () => {
     expect(client.startTrace({ model: "test", provider: "custom" }).end({ confidenceBps: 12_000 }).confidenceBps).toBe(10_000);
   });
 
+  it("names the approved request on the trace and on the tool call that carried it out", async () => {
+    const client = createSpanrail({ apiKey: "test", baseUrl: "https://example.test", service: "test", flushIntervalMs: 0 });
+    const trace = client.startTrace({ model: "test", provider: "custom", checkpointId: "cp-1" });
+    await client.guardTool("refund", async () => "ok", { trace, checkpointId: "cp-2" })({});
+    const failing = client.guardTool("wire", async () => { throw new Error("down"); }, { trace, checkpointId: "cp-3" });
+    await expect(failing({})).rejects.toThrow("down");
+    const payload = trace.end();
+    expect(payload.checkpointId).toBe("cp-1");
+    expect(payload.spans.map((span) => [span.status, span.attributes["spanrail.checkpoint_id"]])).toEqual([["ok", undefined], ["ok", "cp-2"], ["error", "cp-3"]]);
+    expect(client.startTrace({ model: "test", provider: "custom" }).end()).not.toHaveProperty("checkpointId");
+  });
+
   it("shares alternating-tool detection in a run and isolates independent runs", async () => {
     const client = createSpanrail({ apiKey: "test", baseUrl: "https://example.test", service: "test", flushIntervalMs: 0 });
     const run = client.startTrace({ model: "test", provider: "custom" });

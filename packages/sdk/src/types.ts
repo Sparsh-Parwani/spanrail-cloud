@@ -34,6 +34,8 @@ export interface StartTraceOptions {
   tags?: string[];
   confidenceBps?: number;
   startedAt?: Date | string;
+  /** The approved request this trace carries out. The queue then shows how the work ended. */
+  checkpointId?: string;
 }
 
 export interface SpanInput {
@@ -47,6 +49,8 @@ export interface SpanInput {
   tokensIn?: number;
   tokensOut?: number;
   costMicrocents?: number;
+  /** The approved request this span carried out. It speaks for the request instead of the trace. */
+  checkpointId?: string;
   attributes?: Record<string, unknown>;
 }
 
@@ -92,6 +96,7 @@ export interface WireTracePayload {
   confidenceBps?: number;
   tags: string[];
   startedAt: string;
+  checkpointId?: string;
   spans: WireSpanPayload[];
 }
 
@@ -132,6 +137,10 @@ export interface ApprovalCheckpointStatus {
   decisionNote: string | null;
   decidedByLabel: string | null;
   executionResult: Record<string, unknown> | null;
+  /** What your worker reported. Missing when the server is older than SDK 0.3. */
+  workerStatus?: "succeeded" | "failed" | null;
+  workerTraceId?: string | null;
+  workerReportedAt?: string | null;
   webhookStatus: string | null;
   decidedAt: string | null;
   expiresAt: string | null;
@@ -144,6 +153,8 @@ export interface InlineGuardrailOptions {
   detectPingPong?: boolean;
   maxSpendMicrocents?: number;
   trace?: TraceHandle;
+  /** The approved request this tool carries out. Needs `trace`. */
+  checkpointId?: string;
 }
 
 export interface TraceHandle {

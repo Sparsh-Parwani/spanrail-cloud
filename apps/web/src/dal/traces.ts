@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import { and, asc, eq, sql } from "drizzle-orm";
 import { z } from "zod";
 import { assertCapability, AuthorizationError, type WorkspaceContext } from "@/dal/context";
+import { fillRequestTrace, readWorkerReports, recordWorkerReports, type WorkerReport } from "@/dal/worker-reports";
 import { db } from "@/db";
 import {
   guardrailPolicies,
@@ -97,6 +98,8 @@ export const ingestTraceSchema = z.object({
   confidenceBps: z.number().int().min(0).max(10_000).nullable().optional(),
   tags: z.array(z.string().min(1).max(48)).max(16).default([]),
   startedAt: z.string().datetime().optional(),
+  /** The approved request this whole trace carried out. */
+  checkpointId: z.string().uuid().optional(),
   spans: z.array(ingestSpanSchema).max(64).default([]),
 });
 
@@ -384,6 +387,7 @@ export async function ingestTraceBatch(params: {
   externalTraceIds: string[];
   redactionsApplied: number;
   loopsBlocked: number;
+  linkedCheckpointIds: string[];
   primaryServiceName: string;
   polarExternalCustomerId: string | null;
 }> {
@@ -470,6 +474,7 @@ export async function ingestTraceBatch(params: {
           externalTraceIds: cached?.externalTraceIds ?? [],
           redactionsApplied: cached?.redactionsApplied ?? 0,
           loopsBlocked: cached?.loopsBlocked ?? 0,
+          linkedCheckpointIds: cached?.linkedCheckpointIds ?? [],
         };
       }
 
@@ -479,8 +484,9 @@ export async function ingestTraceBatch(params: {
     let newTraceCount = 0;
     const traceIds: string[] = [];
     const externalTraceIds: string[] = [];
+    const workerReports: WorkerReport[] = [];
 
-    for (const item of processed) {
+    for (const [index, item] of processed.entries()) {
       const inserted = await tx
         .insert(traces)
         .values({
@@ -511,6 +517,14 @@ export async function ingestTraceBatch(params: {
 
       let insertedTrace = inserted[0];
       if (insertedTrace) newTraceCount += 1;
+      let namedCheckpointId = incoming[index]!.checkpointId;
+      if (!insertedTrace && !params.incremental) {
+        const filled = await fillRequestTrace(tx, params.target, item);
+        if (filled) {
+          insertedTrace = filled;
+          namedCheckpointId ??= filled.checkpointId;
+        }
+      }
       if (!insertedTrace && params.incremental) {
         const [existing] = await tx.select({ id: traces.id, externalTraceId: traces.externalTraceId })
           .from(traces).where(and(
@@ -520,6 +534,14 @@ export async function ingestTraceBatch(params: {
         insertedTrace = existing;
       }
       if (!insertedTrace) continue;
+      workerReports.push(
+        ...readWorkerReports({
+          traceId: insertedTrace.id,
+          traceStatus: item.status,
+          checkpointId: namedCheckpointId,
+          spans: incoming[index]!.spans,
+        })
+      );
       if (params.incremental) {
         await tx.select({ id: traces.id }).from(traces).where(eq(traces.id, insertedTrace.id)).for("update");
         for (const source of item.spans) {
@@ -637,6 +659,8 @@ export async function ingestTraceBatch(params: {
       }
     }
 
+    const linkedCheckpointIds = await recordWorkerReports(tx, params.target, workerReports);
+
     if (idemRecordId) {
       await tx
         .update(ingestIdempotencyKeys)
@@ -646,6 +670,7 @@ export async function ingestTraceBatch(params: {
             externalTraceIds,
             redactionsApplied,
             loopsBlocked,
+            linkedCheckpointIds,
           },
         })
         .where(eq(ingestIdempotencyKeys.id, idemRecordId));
@@ -658,6 +683,7 @@ export async function ingestTraceBatch(params: {
       externalTraceIds,
       redactionsApplied,
       loopsBlocked,
+      linkedCheckpointIds,
     };
   });
 
@@ -678,6 +704,7 @@ export async function ingestTraceBatch(params: {
     externalTraceIds: txResult.externalTraceIds,
     redactionsApplied: txResult.redactionsApplied,
     loopsBlocked: txResult.loopsBlocked,
+    linkedCheckpointIds: txResult.linkedCheckpointIds,
     primaryServiceName: processed[0]?.serviceName ?? "unknown",
     polarExternalCustomerId,
   };

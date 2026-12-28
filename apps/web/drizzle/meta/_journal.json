@@ -43,6 +43,13 @@
       "when": 1798486458095,
       "tag": "0005_optional_confidence_and_impact",
       "breakpoints": true
+    },
+    {
+      "idx": 6,
+      "version": "7",
+      "when": 1798486690937,
+      "tag": "0006_worker_reports",
+      "breakpoints": true
     }
   ]
 }

@@ -8,15 +8,23 @@ export interface ApprovalStatusView {
   tone: ApprovalTone;
 }
 
+function getWorkerView(decision: string, workerStatus: HitlCheckpointDto["workerStatus"]): ApprovalStatusView {
+  if (workerStatus === "succeeded") return { label: `${decision} · worker succeeded`, tone: "pass" };
+  if (workerStatus === "failed") return { label: `${decision} · worker failed`, tone: "fail" };
+  return { label: `${decision} · worker pending`, tone: "waiting" };
+}
+
 /** Words for every state the server saves. The tone picks the color and the sign. */
-export function getApprovalStatus(checkpoint: Pick<HitlCheckpointDto, "state">): ApprovalStatusView {
+export function getApprovalStatus(
+  checkpoint: Pick<HitlCheckpointDto, "state" | "workerStatus">
+): ApprovalStatusView {
   switch (checkpoint.state) {
     case "PENDING_APPROVAL":
       return { label: "Pending approval", tone: "waiting" };
     case "APPROVED":
-      return { label: "Approved · worker pending", tone: "waiting" };
+      return getWorkerView("Approved", checkpoint.workerStatus);
     case "EDITED_APPROVED":
-      return { label: "Edited · worker pending", tone: "waiting" };
+      return getWorkerView("Edited", checkpoint.workerStatus);
     case "COMPLETED":
       return { label: "Demo completed", tone: "pass" };
     case "REJECTED":

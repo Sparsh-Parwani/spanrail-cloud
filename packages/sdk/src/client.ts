@@ -389,6 +389,7 @@ export function createSpanrail(config: SpanrailConfig): SpanrailClient {
           costMicrocents: Math.max(0, Math.round(input.costMicrocents ?? 0)),
           attributes: capAttributes({
             "gen_ai.operation.name": otelOperation,
+            ...(input.checkpointId ? { "spanrail.checkpoint_id": input.checkpointId } : {}),
             ...(input.kind === "tool" ? { "gen_ai.tool.name": input.name.replace(/^tool\./, "") } : {}),
             ...(input.tokensIn ? { "gen_ai.usage.input_tokens": input.tokensIn } : {}),
             ...(input.tokensOut ? { "gen_ai.usage.output_tokens": input.tokensOut } : {}),
@@ -457,6 +458,7 @@ export function createSpanrail(config: SpanrailConfig): SpanrailClient {
             : { confidenceBps: Math.max(0, Math.min(10_000, Math.round(confidenceBps))) }),
           tags: Array.from(new Set([...(options.tags ?? []), ...(endOptions?.tags ?? [])])),
           startedAt: startedAtIso,
+          ...(options.checkpointId ? { checkpointId: options.checkpointId } : {}),
           spans: [rootSpan, ...traceSpans],
         };
 
@@ -496,6 +498,7 @@ export function createSpanrail(config: SpanrailConfig): SpanrailClient {
           kind: "guardrail",
           status: "blocked",
           durationMs: 1,
+          checkpointId: options.checkpointId,
           attributes: {
             tool: toolName,
             reason: err instanceof Error ? err.message : "loop_aborted",
@@ -513,6 +516,7 @@ export function createSpanrail(config: SpanrailConfig): SpanrailClient {
           kind: "tool",
           status: "ok",
           durationMs,
+          checkpointId: options.checkpointId,
           attributes: {
             "gen_ai.tool.name": toolName,
             inline_pii_redactions: sanitizedArgs.redactions,
@@ -527,6 +531,7 @@ export function createSpanrail(config: SpanrailConfig): SpanrailClient {
           kind: "tool",
           status: "error",
           durationMs,
+          checkpointId: options.checkpointId,
           attributes: {
             "gen_ai.tool.name": toolName,
             error_name: error instanceof Error ? error.name : "ToolError",

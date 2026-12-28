@@ -10,15 +10,33 @@ vi.mock("next/server", async (importOriginal) => ({
   after: vi.fn(),
 }));
 
+import { GET as readApproval } from "@/app/api/v1/hitl/checkpoints/[id]/route";
 import { POST as createApproval } from "@/app/api/v1/hitl/checkpoints/route";
+import { POST as sendTraces } from "@/app/api/v1/traces/route";
+import type { OrgWorkspaceContext } from "@/dal/context";
 import { db } from "@/db";
 import { hitlCheckpoints, traces } from "@/db/schema";
 import { promoteTraceToEvalCase } from "@/dal/eval-cases";
-import { listHitlCheckpoints } from "@/dal/hitl";
+import { decideHitlCheckpoint, listHitlCheckpoints } from "@/dal/hitl";
 import { getTraceWithSpans, ingestTraceBatch, queryTracesPage } from "@/dal/traces";
 import { apiRequest, approvalBody, cleanUp, createApiKey, createWorkspace } from "./helpers";
 
 const PATH = "/api/v1/hitl/checkpoints";
+
+async function request(key: string, extra: Record<string, unknown> = {}) {
+  const response = await createApproval(apiRequest(PATH, { key, body: approvalBody(extra) }));
+  expect(response.status).toBe(201);
+  return (await response.json()) as { checkpointId: string; traceId: string };
+}
+const decide = (ctx: OrgWorkspaceContext, checkpointId: string, decision: "approve" | "edit_approve" | "reject" = "approve") =>
+  decideHitlCheckpoint(ctx, { checkpointId, expectedVersion: 1, decision, editedPayload: decision === "edit_approve" ? { amount_cents: 45_000 } : null });
+const read = async (key: string, id: string) =>
+  (await readApproval(apiRequest(`${PATH}/${id}`, { key }), { params: Promise.resolve({ id }) })).json();
+const send = async (key: string, trace: Record<string, unknown>) => {
+  const response = await sendTraces(apiRequest("/api/v1/traces", { key, body: { serviceName: "worker", model: "test", provider: "custom", latencyMs: 20, ...trace } }));
+  expect(response.status).toBe(201);
+  return (await response.json()) as { traceIds: string[]; insertedCount: number; linkedCheckpointIds: string[] };
+};
 
 beforeAll(async () => { await migrate(db, { migrationsFolder: "./drizzle" }); });
 afterAll(cleanUp);
@@ -48,6 +66,87 @@ describe("creating an approval request", () => {
     expect(zero).toMatchObject({ confidenceBps: 0, estimatedImpactCents: 0 });
     const [saved] = await db.select().from(traces).where(eq(traces.id, empty!.traceId));
     expect(saved!.confidenceBps).toBeNull();
+  });
+});
+
+describe("the worker's result", () => {
+  it.each([
+    ["approve", "ok", "APPROVED", "succeeded", "ok"],
+    ["edit_approve", "error", "EDITED_APPROVED", "failed", "error"],
+  ] as const)("after %s, a trace with status %s reaches the request", async (decision, status, state, workerStatus, requestStatus) => {
+    const ctx = await createWorkspace();
+    const key = await createApiKey(ctx);
+    const { checkpointId, traceId } = await request(key);
+    expect((await getTraceWithSpans(ctx, traceId))!.trace.status).toBe("pending_approval");
+
+    await decide(ctx, checkpointId, decision);
+    const settled = (await getTraceWithSpans(ctx, traceId))!;
+    expect(settled.trace.status).toBe("ok");
+    expect(settled.spans[0]).toMatchObject({ status: "ok", attributes: { decision, tool: "issue_refund" } });
+    expect(await read(key, checkpointId)).toMatchObject({ state, workerStatus: null, workerTraceId: null });
+
+    const sent = await send(key, { status, checkpointId });
+    expect(sent.linkedCheckpointIds).toEqual([checkpointId]);
+    expect(await read(key, checkpointId)).toMatchObject({ state, workerStatus, workerTraceId: sent.traceIds[0] });
+    const [shown] = await listHitlCheckpoints(ctx);
+    expect(shown).toMatchObject({ workerStatus, workerTraceId: sent.traceIds[0] });
+    expect((await getTraceWithSpans(ctx, traceId))!.trace.status).toBe(requestStatus);
+  });
+
+  it("closes the trace of a rejected request", async () => {
+    const ctx = await createWorkspace();
+    const { checkpointId, traceId } = await request(await createApiKey(ctx));
+    await decide(ctx, checkpointId, "reject");
+    expect((await getTraceWithSpans(ctx, traceId))!).toMatchObject({ trace: { status: "blocked" }, spans: [{ status: "blocked" }] });
+  });
+
+  it("lets a retried worker replace a failure, but keeps a success", async () => {
+    const ctx = await createWorkspace();
+    const key = await createApiKey(ctx);
+    const { checkpointId } = await request(key);
+    await decide(ctx, checkpointId);
+    await send(key, { status: "error", checkpointId });
+    const second = await send(key, { status: "ok", checkpointId });
+    await send(key, { status: "error", checkpointId });
+    expect(await read(key, checkpointId)).toMatchObject({ workerStatus: "succeeded", workerTraceId: second.traceIds[0] });
+  });
+
+  it("takes the result of the tool call, not of the whole run", async () => {
+    const ctx = await createWorkspace();
+    const key = await createApiKey(ctx);
+    const { checkpointId } = await request(key);
+    await decide(ctx, checkpointId);
+    await send(key, { status: "error", spans: [{ name: "tool.issue_refund", kind: "tool", status: "ok", attributes: { "spanrail.checkpoint_id": checkpointId } }] });
+    expect(await read(key, checkpointId)).toMatchObject({ workerStatus: "succeeded" });
+  });
+
+  it("ignores a report for a request that is undecided, rejected or in another workspace", async () => {
+    const ctx = await createWorkspace();
+    const other = await createWorkspace();
+    const key = await createApiKey(ctx);
+    const otherKey = await createApiKey(other);
+    const { checkpointId } = await request(key);
+    expect((await send(key, { checkpointId })).linkedCheckpointIds).toEqual([]);
+    await decide(ctx, checkpointId);
+    expect((await send(otherKey, { checkpointId })).linkedCheckpointIds).toEqual([]);
+    expect(await read(key, checkpointId)).toMatchObject({ workerStatus: null });
+    const rejected = await request(key);
+    await decide(ctx, rejected.checkpointId, "reject");
+    expect((await send(key, { checkpointId: rejected.checkpointId })).linkedCheckpointIds).toEqual([]);
+  });
+
+  it("fills the request's own trace when a worker without checkpointId sends the same trace ID", async () => {
+    const ctx = await createWorkspace();
+    const key = await createApiKey(ctx);
+    const externalTraceId = "tr_worker_run_1";
+    const { checkpointId, traceId } = await request(key, { externalTraceId });
+    await decide(ctx, checkpointId);
+    const sent = await send(key, { externalTraceId, tokensIn: 12, spans: [{ name: "tool.issue_refund", kind: "tool", durationMs: 20 }] });
+    expect(sent).toMatchObject({ insertedCount: 0, traceIds: [traceId], linkedCheckpointIds: [checkpointId] });
+    const detail = (await getTraceWithSpans(ctx, traceId))!;
+    expect(detail.trace).toMatchObject({ status: "ok", serviceName: "worker", model: "test", tokensIn: 12 });
+    expect(detail.spans.map((span) => span.name).sort()).toEqual(["hitl.gate:issue_refund", "tool.issue_refund"]);
+    expect(await read(key, checkpointId)).toMatchObject({ workerStatus: "succeeded", workerTraceId: traceId });
   });
 });
 
