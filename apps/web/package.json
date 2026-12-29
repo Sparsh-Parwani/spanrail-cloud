@@ -8,7 +8,7 @@
   },
   "scripts": {
     "dev": "next dev --turbopack",
-    "build": "next build",
+    "build": "next build && tsx scripts/migrate-on-release.ts",
     "start": "next start",
     "lint": "eslint .",
     "typecheck": "tsc --noEmit",

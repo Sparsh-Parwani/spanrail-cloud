@@ -150,6 +150,10 @@ pnpm --filter @spanrail/sdk build
 pnpm --filter web dev
 ```
 
+## Releases
+
+A push to `main` goes online through Vercel. The production build ends with `scripts/migrate-on-release.ts`, which applies pending migrations with the settings of production. If one fails, the build fails and the version that is online stays. Other builds skip this step.
+
 ## Scheduled jobs
 
 `apps/web/vercel.json` runs two jobs once a day, the most a Vercel Hobby plan allows. `/api/cron/hitl-messages` expires overdue approval requests and sends the messages that are due. Between runs, ordinary traffic does the same work: any approval or trace call, a decision, or an open queue. For steady retries without traffic, call that address every few minutes with `Authorization: Bearer <CRON_SECRET>`, from a paid Vercel plan or any other scheduler.
