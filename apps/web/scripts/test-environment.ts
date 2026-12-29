@@ -1,6 +1,16 @@
 import { config } from "dotenv";
 import { readFileSync, existsSync } from "node:fs";
 import { parse } from "dotenv";
+import { createHash } from "node:crypto";
+
+/** SHA-256 of "host/database" of the live database, without "-pooler". Tests must never write there, wherever they run. */
+const LIVE_DATABASE = "a1f7e467666b4864d4663c74b5512357b12145d3778d8de7ec3e992615dcb27a";
+
+export function isLiveDatabase(raw: string, live = LIVE_DATABASE): boolean {
+  const url = new URL(raw);
+  const name = `${url.hostname.replace("-pooler.", ".")}${url.pathname}`;
+  return createHash("sha256").update(name).digest("hex") === live;
+}
 
 export function normalizeTestDatabaseUrl(raw: string) {
   const url = new URL(raw);
@@ -16,6 +26,9 @@ export function configureTestDatabase() {
   const raw = process.env.TEST_DATABASE_URL;
   if (!raw) throw new Error("TEST_DATABASE_URL is required. Production DATABASE_URL is never a test fallback.");
   const normalizedRaw = normalizeTestDatabaseUrl(raw);
+  if (isLiveDatabase(normalizedRaw)) {
+    throw new Error("TEST_DATABASE_URL is the live database. Point it at the Neon test branch.");
+  }
   const test = new URL(normalizedRaw);
   const production = existsSync(".env.local") ? parse(readFileSync(".env.local")) : {};
   for (const candidate of [production.DATABASE_URL, production.DATABASE_URL_UNPOOLED, ...(process.env.SPANRAIL_TEST_ENVIRONMENT === "1" ? [] : [process.env.DATABASE_URL, process.env.DATABASE_URL_UNPOOLED])]) {
