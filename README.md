@@ -152,7 +152,7 @@ pnpm --filter web dev
 
 ## Releases
 
-A push to `main` goes online through Vercel. The production build ends with `scripts/migrate-on-release.ts`, which applies pending migrations with the settings of production. If one fails, the build fails and the version that is online stays. Other builds skip this step.
+A push to `main` goes online through Vercel. The production build ends with `scripts/migrate-on-release.ts`, which applies pending migrations with the settings of production. If one fails, the build fails and the version that is online stays. Other builds skip this step. To update older rows in the same place, set `RELEASE_BACKFILL` to `report`, read the counts in the build log, then set it to `apply` for one more release and remove it.
 
 ## Scheduled jobs
 
