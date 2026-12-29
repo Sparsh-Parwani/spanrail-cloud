@@ -8,6 +8,7 @@ import { consumeRateLimitBucket, findActiveSandboxByCookie, SANDBOX_COOKIE_NAME 
 import { db } from "@/db";
 import { organization } from "@/db/schema";
 import { auth } from "@/lib/auth";
+import { isCrawler } from "@/lib/crawlers";
 import {
   canOrgRolePerform,
   canReadonlyPreviewPerform,
@@ -20,9 +21,6 @@ import {
 import { RateLimitError } from "@/lib/rate-limit";
 
 const API_KEY_CALLS_PER_MINUTE = 120;
-
-const CRAWLER_UA_RE =
-  /bot|crawler|spider|slurp|facebookexternalhit|twitterbot|slackbot|discordbot|whatsapp|linkedinbot|embedly|quora|pinterest|bingpreview|google-inspectiontool/i;
 
 export type OrgWorkspaceContext = {
   kind: "org";
@@ -123,8 +121,7 @@ export async function requireWorkspaceOrBootstrap(currentPath = "/"): Promise<Wo
   if (ctx) return ctx;
 
   const reqHeaders = await headers();
-  const ua = reqHeaders.get("user-agent") ?? "";
-  if (CRAWLER_UA_RE.test(ua) && !ua.includes("HeadlessChrome")) {
+  if (isCrawler(reqHeaders.get("user-agent"))) {
     return {
       kind: "readonly_preview",
       tenantKey: "readonly_preview",
