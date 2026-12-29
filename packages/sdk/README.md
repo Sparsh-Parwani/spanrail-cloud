@@ -9,16 +9,10 @@ Zero-dependency TypeScript ingestion & inline guardrail SDK for **Spanrail Cloud
 ## Install
 
 ```bash
-git clone https://github.com/Sparsh-Parwani/spanrail-cloud.git
-cd spanrail-cloud
-pnpm install --frozen-lockfile
-pnpm --filter @spanrail/sdk build
-pnpm --filter @spanrail/sdk pack --pack-destination C:/dev/spanrail-sdk-package
-# In your own project:
-pnpm add C:/dev/spanrail-sdk-package/spanrail-sdk-0.3.0.tgz
+pnpm add @spanrail/sdk
 ```
 
-The public npm package is not published. The checkout/tarball workflow above is the supported external setup. Publishing requires a separate reviewed release. Use the tarball from the remediation branch until these changes merge.
+Needs Node 22 or later. Make an API key in the settings of your Spanrail Cloud workspace.
 
 ## Quickstart (Inline Guardrails + Vercel AI SDK 7+)
 
@@ -90,6 +84,7 @@ const verified = await verifyHitlWebhookSignature({
 ## Author
 
 Sparsh Parwani (`https://github.com/Sparsh-Parwani`) · MIT License
+
 ## Delivery and run boundaries
 
 `flush()` reports failed delivery. Retryable network/429/5xx batches stay in bounded memory with the same idempotency key for the next flush. `pendingCount()` includes retained items; `deliveryFailureCount()` counts failed item deliveries, and `droppedCount()` counts overflow, permanent HTTP failures, and enqueue after shutdown. Configure `onDeliveryError(result)` for automatic flushes; without it the client logs a warning. Await `shutdown()` before your process ends and inspect its result; use host `waitUntil` where applicable.

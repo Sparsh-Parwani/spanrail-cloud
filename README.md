@@ -89,13 +89,7 @@ The spend and confidence limits in Settings apply to the demo agent only. A call
 ## `@spanrail/sdk` v0.3 Quickstart
 
 ```bash
-git clone https://github.com/Sparsh-Parwani/spanrail-cloud.git
-cd spanrail-cloud
-pnpm install --frozen-lockfile
-pnpm --filter @spanrail/sdk build
-pnpm --filter @spanrail/sdk pack --pack-destination C:/dev/spanrail-sdk-package
-# Run from your consuming project:
-pnpm add C:/dev/spanrail-sdk-package/spanrail-sdk-0.3.0.tgz
+pnpm add @spanrail/sdk
 ```
 
 ```ts
